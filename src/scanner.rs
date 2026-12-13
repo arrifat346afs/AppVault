@@ -1,0 +1,183 @@
+use crate::{config::Config, model::AppRecord};
+use anyhow::{Context, Result};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::{Duration, Instant, UNIX_EPOCH},
+};
+
+pub struct ScanResult {
+    pub apps: Vec<AppRecord>,
+    pub warnings: Vec<String>,
+}
+pub fn candidates(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = vec![];
+    for entry in fs::read_dir(dir).with_context(|| format!("Cannot scan {}", dir.display()))? {
+        let entry = entry?;
+        // Immediate children only. A symlink to a regular file is allowed; directories are never traversed.
+        if !entry.path().is_file() {
+            continue;
+        }
+        if entry
+            .path()
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("appimage"))
+        {
+            out.push(entry.path());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+pub fn scan(config: &Config, old: &[AppRecord], icons: &Path, force: bool) -> Result<ScanResult> {
+    let paths = candidates(&config.directory)?;
+    let index = crate::desktop::index_in(&crate::desktop::application_dirs());
+    let mut apps = vec![];
+    let mut warnings = vec![];
+    for path in paths {
+        let stat = match fs::metadata(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                warnings.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        let modified_ns = stat
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let cached = old.iter().find(|a| a.path == path).or_else(|| {
+            old.iter()
+                .find(|a| a.device == stat.dev() && a.inode == stat.ino())
+        });
+        let same_path = cached.is_some_and(|a| a.path == path);
+        let mut app = cached.cloned().unwrap_or_default();
+        let id = cached
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| crate::storage::id_for_path(&path));
+        if force
+            || cached.is_none()
+            || app.size != stat.len()
+            || app.modified_ns != modified_ns
+            || app.inode != stat.ino()
+        {
+            let metadata = std::panic::catch_unwind(|| crate::metadata::inspect(&path, icons, &id));
+            match metadata {
+                Ok(Ok(m)) => app.metadata = m,
+                Ok(Err(e)) => {
+                    warnings.push(format!("{}: {e:#}", path.display()));
+                    continue;
+                }
+                Err(_) => {
+                    warnings.push(format!("{}: malformed filesystem", path.display()));
+                    continue;
+                }
+            }
+            app.release = None;
+            app.checked_at = None;
+            if app.source.as_ref().is_some_and(|s| s.verified) {
+                app.update_state = crate::model::UpdateState::Failed;
+                app.error = Some("The application changed. Check for updates again.".into());
+            }
+        }
+        let after = fs::metadata(&path)?;
+        if after.len() != stat.len()
+            || after.ino() != stat.ino()
+            || crate::updater::modified_ns(&after) != modified_ns
+        {
+            warnings.push(format!(
+                "{} changed during inspection; waiting for the next scan",
+                path.display()
+            ));
+            continue;
+        }
+        app.executable = stat.permissions().mode() & 0o111 != 0;
+        app.id = id;
+        app.path = path;
+        app.size = stat.len();
+        app.modified_ns = modified_ns;
+        app.device = stat.dev();
+        app.inode = stat.ino();
+        app.desktop_entries = crate::desktop::find(&index, &app.path);
+        // On rename only remove entries we own; leave other managers' entries untouched.
+        if !same_path && let Some(previous) = cached {
+            for entry in &previous.desktop_entries {
+                if crate::desktop::is_owned(entry)
+                    && let Err(e) = crate::desktop::remove_owned(entry)
+                {
+                    warnings.push(e.to_string());
+                }
+            }
+        }
+        if app.source.is_none() {
+            app.source = crate::providers::discover(&app.metadata);
+        }
+        if app.source.as_ref().is_some_and(|s| !s.verified) {
+            app.update_state = crate::model::UpdateState::NeedsConfirmation;
+        }
+        if config.auto_integrate && !app.integrated() {
+            match crate::desktop::integrate(&app) {
+                Ok(p) => app.desktop_entries.push(p),
+                Err(e) => {
+                    warnings.push(format!("{}: integration failed: {e:#}", app.metadata.name))
+                }
+            }
+        }
+        app.managed_desktop_entries = app
+            .desktop_entries
+            .iter()
+            .filter(|p| crate::desktop::is_owned(p))
+            .cloned()
+            .collect();
+        apps.push(app);
+    }
+    // External desktop entries are retained even after the AppImage disappears.
+    for removed in old.iter().filter(|a| {
+        !a.path.exists()
+            && !apps
+                .iter()
+                .any(|b| b.path == a.path || (b.device == a.device && b.inode == a.inode))
+    }) {
+        for p in &removed.desktop_entries {
+            if crate::desktop::is_owned(p)
+                && let Err(e) = crate::desktop::remove_owned(p)
+            {
+                warnings.push(e.to_string());
+            }
+        }
+    }
+    Ok(ScanResult { apps, warnings })
+}
+
+pub fn watch(
+    directory: &Path,
+    trigger: impl Fn() + Send + 'static,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<std::thread::JoinHandle<()>> {
+    use notify::{RecursiveMode, Watcher};
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(event) = res
+            && !matches!(event.kind, notify::EventKind::Access(_))
+        {
+            let _ = tx.send(());
+        }
+    })?;
+    watcher.watch(directory, RecursiveMode::NonRecursive)?;
+    Ok(std::thread::spawn(move || {
+        let _watcher = watcher;
+        let mut dirty = None;
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            if rx.recv_timeout(Duration::from_millis(150)).is_ok() {
+                dirty = Some(Instant::now());
+            }
+            if dirty.is_some_and(|t| t.elapsed() >= Duration::from_millis(600)) {
+                dirty = None;
+                trigger();
+            }
+        }
+    }))
+}

@@ -1,0 +1,46 @@
+[package]
+name = "appvault"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A native, non-invasive AppImage manager for Linux"
+license = "MIT"
+
+[features]
+ui-smoke = ["eframe/__screenshot"]
+
+[dependencies]
+anyhow = "1"
+backhand = { version = "0.25.5", default-features = false, features = ["xz", "xz-static", "gzip", "zstd", "lz4", "error-strings"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+notify = "9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+object = { version = "0.41", default-features = false, features = ["read", "std"] }
+quick-xml = "0.42"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+futures-util = "0.3"
+tempfile = "3"
+sha2 = "0.10"
+sha1 = "0.10"
+hex = "0.4"
+url = { version = "2", features = ["serde"] }
+version-compare = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico", "webp"] }
+resvg = { version = "0.51", default-features = false }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+libc = "0.2"
+fs2 = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[dev-dependencies]
+rcgen = "0.14"
+rustls = "0.23"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+

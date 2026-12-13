@@ -1,0 +1,12 @@
+pub mod appimage;
+pub mod config;
+pub mod desktop;
+pub mod launcher;
+pub mod metadata;
+pub mod model;
+pub mod providers;
+pub mod scanner;
+pub mod storage;
+pub mod tasks;
+pub mod ui;
+pub mod updater;

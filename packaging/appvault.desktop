@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=AppVault
+Comment=Discover, integrate and update your AppImages
+Exec=appvault
+Icon=appvault
+Terminal=false
+Categories=Settings;PackageManager;
+StartupWMClass=io.appvault.AppVault
+X-AppImage-Version=0.1.0

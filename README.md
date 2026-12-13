@@ -1,0 +1,142 @@
+# AppVault
+
+A native Linux AppImage manager written in Rust and egui/eframe. AppVault works with the files you already have: it discovers, inspects, integrates, launches, checks for updates, downloads replacements, and keeps rollback backups. The interface contains live application records; it has no example application data or web runtime.
+
+## Run
+
+The release files are in `dist/`:
+
+```sh
+chmod +x dist/AppVault-0.1.0-x86_64.AppImage
+./dist/AppVault-0.1.0-x86_64.AppImage
+# Or use the ordinary Linux executable:
+./dist/appvault-0.1.0-linux-x86_64
+```
+
+AppVault starts with `~/Applications`. Settings accept another absolute directory (including `~/` shorthand). Automatic discovery, directory monitoring, desktop integration, and checks of confirmed sources are enabled initially. **Automatic installation of updates is disabled.** A missing application directory is created when automatic discovery is enabled.
+
+Only immediate regular files and links to regular files with a case-insensitive `.AppImage` extension are candidates. Directories, including `appman/` and `descify/`, are never traversed. The ELF/AppImage signatures and filesystem structure are checked; an extension alone is insufficient. Discovery never moves, renames, executes, or changes the permissions of an image. The first launch of a non-executable image asks before adding the owner execute bit.
+
+The window supports native Wayland and X11, system/dark/light themes, grid/list layouts, search, sorting, application details, source configuration, and individual or bulk updates. Set `WINIT_UNIX_BACKEND=x11` if you explicitly want the X11 backend. No background daemon is installed: discovery and scheduled checks run while AppVault is open.
+
+## Build
+
+Rust **1.95 or later**, a C/C++ compiler, CMake, pkg-config, and Linux development libraries are required. Dependencies are pinned in `Cargo.lock`. XZ and Zstandard support are compiled into the executable; FUSE, `unsquashfs`, and `mksquashfs` are **not required to inspect files or build our package**.
+
+Debian/Ubuntu:
+
+```sh
+sudo apt-get install build-essential cmake pkg-config libxkbcommon-dev \
+  libwayland-dev libegl1-mesa-dev libgl1-mesa-dev desktop-file-utils
+cargo build --release --locked --bin appvault
+cargo run --release --bin appvault
+```
+
+Arch Linux:
+
+```sh
+sudo pacman -S --needed base-devel cmake pkgconf libxkbcommon wayland mesa libglvnd desktop-file-utils
+cargo build --release --locked --bin appvault
+```
+
+At runtime the host provides its glibc, graphics drivers, EGL/OpenGL, XKB, and the relevant Wayland or X11 libraries. `xdg-open` opens folders and websites. `update-desktop-database` is used if installed. GnuPG is optional, needed when verifying detached publisher signatures. Launching an older third-party AppImage may still require the FUSE version that its own runtime expects; inspection does not.
+
+The delivered x86_64 packages are built against Ubuntu 22.04's glibc 2.35 baseline. Building locally against a newer glibc can raise the minimum supported distribution. The CI workflow builds on Ubuntu 22.04; native Wayland and X11 are both enabled. Other architectures can be built from source, but require a matching, reviewed runtime lock to package an AppImage.
+
+## Update mechanisms
+
+| Provider | Discovery and behavior |
+| --- | --- |
+| AppImage embedded information | Reads `.upd_info` without running the runtime. Recognizes `gh-releases-zsync` and `zsync` transports. Unsupported transports stay visible in details for manual configuration. |
+| GitHub Releases | Uses an explicit repository from embedded update information, an AppStream VCS URL, or user configuration. Supports pinned tags, stable/prerelease preferences, wildcard asset patterns, GitHub asset SHA-256 digests, common SHA256SUMS manifests, and matching detached `.asc`/`.sig` files. |
+| GitLab Releases | Supports gitlab.com and manually configured self-hosted project URLs through the GitLab releases API and release asset links. Prerelease filtering uses common tag markers because the API does not expose GitHub's prerelease flag. |
+| Zsync | Reads bounded control headers, resolves the target URL, checks declared length and SHA-1, and downloads the complete replacement. **Differential block reuse is not implemented.** A filename version can be overridden manually. SHA-1 checks integrity; it does not establish publisher identity. |
+| AppStream | A manually configured HTTPS XML feed with release artifacts, locations, platform information and checksums. Multiple component feeds require an application asset pattern. Embedded historical release lists are never mistaken for an installed version or a live update endpoint. |
+| Direct HTTPS / manual | User supplies the official asset URL, offered version, and optional SHA-256. Useful for fixed or versioned official downloads; the offered version must be updated manually when the URL does not provide version metadata. |
+
+Repository names are never guessed from display names. Automatically discovered sources start **unconfirmed**. Open application details → Configure update source, verify the repository/download endpoint yourself, then select the verification checkbox and save. Unconfirmed sources are neither contacted nor downloaded. Confirmed choices persist across restarts and file renames detected by inode.
+
+Asset selection filters for AppImage format and architecture names, refuses ambiguous matches, and validates the downloaded ELF architecture before installation. Stable is the default channel. Version comparison accepts dated and partial versions as well as semantic-style versions. Uncomparable or missing versions get an explicit unknown state; they are not treated as newer. No updates are installed in that state. GitHub checks use the public unauthenticated API and may report rate limits. A failed check is visible in the details panel and Activity history.
+
+When a SHA-256/SHA-1 is supplied, a mismatch aborts replacement. If no checksum is available but a detached signature is published, GnuPG must validate it against a fully trusted key in your keyring or the full signing fingerprint configured for that source. Keys are never imported or fetched automatically. Configuring a fingerprint requires a detached signature even if a checksum also exists. Embedded AppImage `.sha256_sig` signatures and arbitrary signing formats are not currently verified; unsupported native update transports such as Pling are not automatically resolved.
+
+## File and desktop-entry safety
+
+Existing desktop entries are indexed from `$XDG_DATA_HOME/applications`, `$XDG_DATA_DIRS`, and the standard user/system directories. Matching resolves `Exec` and `TryExec` paths, quotes, escapes, field codes, symlinks, and identifiable wrappers (`env`, `nice`, `nohup`, `setsid`). Names are not used for identity. Arbitrary shell expressions and wrapper scripts are intentionally not executed or guessed; entries concealed behind such scripts may require manual review.
+
+New entries are built from a whitelist of sanitized metadata, with an absolute, correctly quoted executable path and a unique `appvault-<id>.desktop` identifier. Embedded commands, actions, environment settings, and shell fragments are never copied into launchers. Icons are rasterized into bounded PNGs without resolving external SVG resources. Application entries and icons go into the user's XDG data directory without root access.
+
+AppVault records a content hash for entries it creates. It will remove an entry only if both ownership and current contents match that record. External entries and externally modified generated entries remain untouched. Removed or renamed images are reconciled on the next scan; only unchanged entries owned by AppVault are eligible for automatic cleanup. Removal from the details panel requires confirmation before deleting the actual AppImage. Backups remain, and other managers' desktop entries remain.
+
+An update:
+
+1. Locks the application against simultaneous operations and checks its scan fingerprint.
+2. Downloads over HTTPS into a temporary file beside the original, with progress, speed, cancellation, timeouts, and a 16 GiB safety limit.
+3. Checks available checksums/signatures, validates ELF architecture and the replacement SquashFS filesystem, and rechecks that the original has not changed.
+4. Copies and synchronizes a backup, preserves permission bits, then uses same-filesystem atomic replacement at the **original filename and location**.
+5. Refreshes metadata and icons and retains the configured number of backups (at least one).
+
+The original is never deleted before successful validation. Cancelled and failed downloads are discarded. Updating symbolic links and multiply hard-linked files is refused to avoid changing their semantics; manage the original file explicitly instead. AppVault never terminates an application. Best-effort `/proc` checks reject detected running images; process visibility restrictions and third-party runtimes can limit detection, so close the application before updating. External managers do not honor AppVault's locks; fingerprint checks detect ordinary concurrent changes, but AppVault cannot make other managers participate in its transaction.
+
+Backups live beside each image in `.appvault-backups/<id>/`. This directory is ignored by discovery. “Roll back to previous version” restores the newest backup through the same validation/atomic replacement path and backs up the current file. The previous binary can also be recovered manually from that directory if AppVault cannot start.
+
+## Metadata and persistence
+
+Type 2 inspection reads ELF sections, SquashFS metadata, selected desktop/AppStream files, `.DirIcon`, and matching image resources. Gzip, XZ, Zstd and LZ4 SquashFS compression are supported. Type 1 ISO images are recognized and listed with a clear legacy metadata limitation. Unsupported filesystems or missing fields produce unknown values and diagnostics rather than made-up metadata. Input lengths, filesystem inode counts, XML nesting, image dimensions and extracted resource sizes are bounded. This is defensive parsing, not an OS sandbox around parser libraries.
+
+Files use the XDG conventions:
+
+| Location | Purpose |
+| --- | --- |
+| `$XDG_CONFIG_HOME/appvault/config.json` | Preferences; defaults to `~/.config/appvault/` |
+| `$XDG_DATA_HOME/appvault/library.json` | Versioned application records, metadata fingerprints and confirmed sources |
+| `$XDG_DATA_HOME/appvault/integrations.json` | Desktop-entry ownership hashes |
+| `$XDG_DATA_HOME/appvault/locks/` | Per-application operation locks |
+| `$XDG_CACHE_HOME/appvault/icons/` | Rasterized icon cache |
+| `$XDG_DATA_HOME/applications/` | Generated desktop entries |
+| `$XDG_DATA_HOME/icons/hicolor/192x192/apps/` | Installed launcher icons |
+
+State uses small, atomically replaced JSON documents rather than a database runtime. Malformed state/settings are reported and retained instead of silently overwritten. Unchanged AppImages reuse cached metadata; a rescan refreshes desktop-entry associations without unpacking their payloads again. Settings → Clear metadata and icon cache forces fresh inspection. Settings include scan/monitor preferences, check frequency, release channel, backups, appearance, download concurrency, and optional automatic installation.
+
+## Architecture
+
+| Module | Responsibility |
+| --- | --- |
+| `scanner` | Shallow discovery, fingerprint caching, rename/removal reconciliation, nonrecursive notify watcher with 600 ms debounce |
+| `appimage` | Bounded ELF, AppImage and filesystem-header validation; `.upd_info` reads |
+| `metadata` | Selective SquashFS metadata reads, AppStream parsing and safe PNG/SVG icon rasterization |
+| `desktop` | XDG entry indexing, executable matching, sanitized integration and ownership tracking |
+| `providers` | Extensible `UpdateProvider` trait; GitHub, GitLab, zsync, AppStream and manual/direct resolution |
+| `updater` | HTTPS streaming, integrity checks, cancellation, locks, backups, atomic replacement and rollback |
+| `storage`, `config` | Versioned atomic persistence, XDG paths and validated preferences |
+| `launcher` | Direct process spawning and desktop folder/URL opening without shell evaluation |
+| `tasks` | Single state coordinator, worker runtime, bounded checks/downloads, progress and notifications |
+| `ui` | egui views, lazy textures, virtualized grid/list rows, dialogs, themes and animations |
+
+The management modules do not depend on the graphical interface. Network operations use a two-thread Tokio runtime; filesystem work uses bounded blocking workers. Checks are limited to four concurrent providers and downloads to the selected limit. GUI work communicates through messages, and icon decoding runs off the UI thread. Only visible cards request textures.
+
+Dependencies were checked against their current registry metadata and upstream documentation during implementation. `eframe 0.38` supports the installed compiler; `backhand 0.25.5` was selected over writing a custom SquashFS decoder and the newer `rust-fs-squashfs` project. The former has established read/write APIs, selectable compressors, and gives the packaging tool the same filesystem implementation used for inspection. `object`, `quick-xml`, `resvg`, `notify`, `reqwest`, and `tokio` provide maintained focused components.
+
+## Tests and packaging
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --all-targets --locked
+bash packaging/build-appimage.sh
+```
+
+Tests construct real ELF/SquashFS fixtures and use isolated HOME/XDG directories and a local TLS server. They cover metadata absence, legacy/malformed images, shallow scans, mixed-case extensions, spaces and reserved characters, quoted/wrapped/symlink launchers, pre-existing integrations, ownership protection, version comparison, asset ambiguity, checksums, unconfirmed sources, failed/truncated/cancelled downloads, successful installation, locks, permission/path preservation, backup/rollback, and debounced filesystem events. They do not launch third-party fixture executables or edit the user's application library.
+
+Packaging combines the official Type 2 runtime with a SquashFS AppDir using `examples/package.rs`. The runtime URL and SHA-256 are pinned in `packaging/runtime.lock`; a changed upstream binary fails the build until deliberately reviewed. Python 3 is needed by the packaging script only. `libgcc_s` is bundled; the host supplies glibc and its graphics stack. `dist/SHA256SUMS` covers both release artifacts. The package supports `APPIMAGE_EXTRACT_AND_RUN=1` for environments without a usable FUSE mount.
+
+Read-only diagnostic commands:
+
+```sh
+./target/release/appvault --inspect /path/to/Application.AppImage
+./target/release/appvault --scan "$HOME/Applications"
+```
+
+They print JSON and never integrate or launch files. Icons extracted for these commands are temporary. `RUST_LOG=appvault=debug` enables structured diagnostics.
+
+Upstream references: [AppImage runtime](https://github.com/AppImage/type2-runtime), [desktop Exec specification](https://specifications.freedesktop.org/desktop-entry/latest/exec-variables.html), [egui/eframe](https://github.com/emilk/egui), [backhand](https://github.com/wcampbell0x2a/backhand).

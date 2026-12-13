@@ -1,0 +1,373 @@
+mod common;
+use appvault::{appimage, desktop, metadata, model::*, providers, scanner, updater};
+use common::*;
+use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+
+#[test]
+fn validates_real_payload_and_reads_only_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("Fixture App.ApPiMaGe");
+    fixture(&path, Some("1.2.3"), 62);
+    let before = fs::read(&path).unwrap();
+    let m = metadata::inspect(&path, &tmp.path().join("cache"), "sample").unwrap();
+    assert_eq!(m.name, "Fixture App");
+    assert_eq!(m.version.as_deref(), Some("1.2.3"));
+    assert_eq!(m.architecture, "x86_64");
+    assert_eq!(m.license.as_deref(), Some("MIT"));
+    assert!(m.icon.unwrap().exists());
+    assert!(m.update_info.unwrap().starts_with("zsync|"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let mut bad = before.clone();
+    bad[352] = 0;
+    fs::write(&path, bad).unwrap();
+    assert!(appimage::validate(&path).is_err());
+}
+#[test]
+fn missing_version_is_unknown_not_appstream_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("NoVersion.AppImage");
+    fixture(&p, None, 62);
+    let m = metadata::inspect(&p, tmp.path(), "icon").unwrap();
+    assert_eq!(m.version, None);
+}
+#[test]
+fn scanner_is_shallow_case_insensitive_and_read_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("apps");
+    fs::create_dir(&dir).unwrap();
+    let p = dir.join("App With Spaces.aPpImAgE");
+    fixture(&p, Some("1"), 62);
+    for sub in ["appman", "descify", "nested"] {
+        fs::create_dir(dir.join(sub)).unwrap();
+        fixture(&dir.join(sub).join("Hidden.AppImage"), Some("3"), 62);
+    }
+    fs::create_dir(dir.join("Directory.AppImage")).unwrap();
+    fs::write(dir.join("Fake.AppImage"), b"not an ELF").unwrap();
+    let cfg = appvault::config::Config {
+        directory: dir.clone(),
+        auto_integrate: false,
+        ..Default::default()
+    };
+    let before = fs::read(&p).unwrap();
+    let permissions = fs::metadata(&p).unwrap().permissions().mode();
+    let result = scanner::scan(&cfg, &[], &tmp.path().join("cache"), false).unwrap();
+    assert_eq!(result.apps.len(), 1);
+    assert_eq!(result.warnings.len(), 1);
+    assert_eq!(result.apps[0].path, p);
+    assert_eq!(fs::read(&p).unwrap(), before);
+    assert_eq!(fs::metadata(&p).unwrap().permissions().mode(), permissions);
+    let new = dir.join("Renamed.AppImage");
+    fs::rename(&p, &new).unwrap();
+    let next = scanner::scan(&cfg, &result.apps, tmp.path(), false).unwrap();
+    assert_eq!(next.apps.len(), 1);
+    assert_eq!(next.apps[0].id, result.apps[0].id);
+    assert_eq!(next.apps[0].path, new);
+    fs::remove_file(new).unwrap();
+    assert!(
+        scanner::scan(&cfg, &next.apps, tmp.path(), false)
+            .unwrap()
+            .apps
+            .is_empty()
+    );
+}
+#[test]
+fn desktop_exec_matching_handles_quotes_wrappers_symlinks_and_fields() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("A $tricky `name` \\ 100%.AppImage");
+    fixture(&path, None, 62);
+    let quoted = desktop::quoted_exec(&path).unwrap();
+    assert_eq!(
+        desktop::exec_tokens(&quoted).unwrap(),
+        vec![path.to_str().unwrap()]
+    );
+    assert!(desktop::references(
+        &format!("[Desktop Entry]\nExec=env FOO=bar {quoted} %U\n"),
+        &path
+    ));
+    assert!(desktop::references(
+        &format!("[Desktop Entry]\nTryExec={}\n", path.display()),
+        &path
+    ));
+    assert!(!desktop::references(
+        &format!("[Desktop Entry]\nName=Fixture App\nExec=echo {quoted}\n"),
+        &path
+    ));
+    assert!(!desktop::references(
+        &format!("[Desktop Entry]\nExec=sh -c {quoted}\n"),
+        &path
+    ));
+    let link = tmp.path().join("alias.AppImage");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert!(desktop::references(
+        &format!(
+            "[Desktop Entry]\nExec={} %f\n",
+            desktop::quoted_exec(&link).unwrap()
+        ),
+        &path
+    ));
+    assert_eq!(desktop::exec_tokens("\"unterminated"), None);
+    assert!(!desktop::references(
+        &format!("[Desktop Entry]\nExec=unknown-wrapper {quoted}\n"),
+        &path
+    ));
+}
+#[test]
+fn safe_updates_preserve_path_permissions_and_original_on_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("Original name.AppImage");
+    fixture(&path, Some("1.0"), 62);
+    let app = record(&path);
+    let original = fs::read(&path).unwrap();
+    let mut bad = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+    bad.write_all(b"HTML error page").unwrap();
+    assert!(updater::install_validated(&app, bad, 2).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let wrong = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+    fixture(wrong.path(), Some("2"), 183);
+    assert!(updater::install_validated(&app, wrong, 2).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let good = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+    fixture(good.path(), Some("2.0"), 62);
+    let backup = updater::install_validated(&app, good, 2).unwrap();
+    assert_eq!(fs::read(backup).unwrap(), original);
+    assert_eq!(record(&path).metadata.version.as_deref(), Some("2.0"));
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o751
+    );
+    let stale = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+    fixture(stale.path(), Some("3"), 62);
+    assert!(updater::install_validated(&app, stale, 2).is_err());
+}
+#[test]
+fn symlinks_and_hardlinks_are_never_replaced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("Original.AppImage");
+    fixture(&p, Some("1"), 62);
+    let link = tmp.path().join("Linked.AppImage");
+    std::os::unix::fs::symlink(&p, &link).unwrap();
+    let stage = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+    fixture(stage.path(), Some("2"), 62);
+    assert!(updater::install_validated(&record(&link), stage, 1).is_err());
+    fs::hard_link(&p, tmp.path().join("Hardlink.AppImage")).unwrap();
+    let stage = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+    fixture(stage.path(), Some("2"), 62);
+    assert!(updater::install_validated(&record(&p), stage, 1).is_err());
+}
+#[test]
+fn providers_require_evidence_and_disambiguate_architectures() {
+    assert!(
+        providers::discover(&Metadata {
+            name: "Firefox".into(),
+            ..Default::default()
+        })
+        .is_none()
+    );
+    let m = Metadata {
+        update_info: Some("gh-releases-zsync|owner|repository|latest|*.AppImage.zsync".into()),
+        ..Default::default()
+    };
+    let s = providers::discover(&m).unwrap();
+    assert!(!s.verified);
+    assert_eq!(s.url, "https://github.com/owner/repository");
+    assert!(providers::compatible("App-x86_64.AppImage", "x86_64"));
+    assert!(!providers::compatible("App-aarch64.AppImage", "x86_64"));
+    assert!(!providers::compatible("App-x86_64.zip", "x86_64"));
+    let assets = vec![
+        Release {
+            asset_name: "App-aarch64.AppImage".into(),
+            ..Default::default()
+        },
+        Release {
+            asset_name: "App-x86_64.AppImage".into(),
+            ..Default::default()
+        },
+    ];
+    assert_eq!(
+        providers::choose(assets, &source(), "x86_64")
+            .unwrap()
+            .asset_name,
+        "App-x86_64.AppImage"
+    );
+    let assets = vec![
+        Release {
+            asset_name: "App.AppImage".into(),
+            ..Default::default()
+        },
+        Release {
+            asset_name: "Other.AppImage".into(),
+            ..Default::default()
+        },
+    ];
+    assert!(providers::choose(assets, &source(), "x86_64").is_err());
+    assert!(providers::https("http://example.org/app.AppImage").is_err());
+    assert!(providers::https("https://user:pass@example.org/app").is_err());
+}
+#[test]
+fn version_comparison_handles_dates_and_non_semver() {
+    use std::cmp::Ordering::*;
+    assert_eq!(providers::compare_versions("v2.10", "2.9"), Some(Greater));
+    assert_eq!(
+        providers::compare_versions("2026.12.13", "2026.9.1"),
+        Some(Greater)
+    );
+    assert_eq!(providers::compare_versions("rolling", "unknown"), None);
+    assert_eq!(
+        providers::compare_versions("1.0.0-rc1", "1.0.0"),
+        Some(Less)
+    );
+}
+#[test]
+fn zsync_and_appstream_have_bounded_verified_assets() {
+    let header=b"zsync: 0.6.2\nFilename: Test-2.0-x86_64.AppImage\nURL: Test-2.0-x86_64.AppImage\nSHA-1: 0123456789012345678901234567890123456789\nLength: 1000\n\nBINARY";
+    let r = providers::zsync::parse_control(header, "https://example.org/latest.zsync", "x86_64")
+        .unwrap();
+    assert_eq!(r.version, "2.0");
+    assert_eq!(r.url, "https://example.org/Test-2.0-x86_64.AppImage");
+    assert!(
+        providers::zsync::parse_control(header, "https://example.org/latest.zsync", "aarch64")
+            .is_err()
+    );
+    let xml=br#"<component><releases><release version="2.1" type="stable"><artifacts><artifact platform="x86_64-linux-gnu"><location>https://example.org/App-x86_64.AppImage</location><checksum type="sha256">abcd</checksum></artifact></artifacts></release></releases></component>"#;
+    assert_eq!(
+        providers::appstream::parse_releases(xml, &source(), "x86_64", false)
+            .unwrap()
+            .version,
+        "2.1"
+    );
+}
+
+#[test]
+fn checksums_signatures_and_release_tags_remain_pinned() {
+    let hash = "ab".repeat(32);
+    assert_eq!(
+        providers::github::checksum_manifest(
+            &format!("{hash}  My App.AppImage\n"),
+            "My App.AppImage"
+        ),
+        Some(hash)
+    );
+    assert!(
+        providers::github::checksum_manifest(
+            &format!("{}  Other.AppImage", "ab".repeat(32)),
+            "My App.AppImage"
+        )
+        .is_none()
+    );
+    let fingerprint = "0123456789012345678901234567890123456789";
+    let status = format!(
+        "[GNUPG:] VALIDSIG {fingerprint} 2026-12-13 0 0 4 0 22 8 00 {fingerprint}\n[GNUPG:] TRUST_UNDEFINED 0 pgp\n"
+    );
+    assert!(updater::signature_status_trusted(
+        &status,
+        Some(fingerprint)
+    ));
+    assert!(!updater::signature_status_trusted(&status, None));
+    assert!(!updater::signature_status_trusted(
+        &status,
+        Some("0000000000000000000000000000000000000000")
+    ));
+    assert!(updater::signature_status_trusted(
+        &status.replace("TRUST_UNDEFINED", "TRUST_FULLY"),
+        None
+    ));
+    let metadata = Metadata {
+        update_info: Some("gh-releases-zsync|owner|repo|v2.0|*.AppImage.zsync".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        providers::discover(&metadata)
+            .unwrap()
+            .release_tag
+            .as_deref(),
+        Some("v2.0")
+    );
+}
+
+#[test]
+fn appstream_keeps_architecture_and_checksum_from_the_same_artifact() {
+    let xml=br#"<component><releases><release version="2.1"><artifacts><artifact platform="x86_64-linux-gnu"><location>https://example.org/App-x86_64.AppImage</location><checksum type="sha256">aaaa</checksum></artifact><artifact platform="aarch64-linux-gnu"><location>https://example.org/App-aarch64.AppImage</location><checksum type="sha256">bbbb</checksum></artifact></artifacts></release></releases></component>"#;
+    let r = providers::appstream::parse_releases(xml, &source(), "x86_64", false).unwrap();
+    assert!(r.url.contains("x86_64"));
+    assert_eq!(r.checksum.as_deref(), Some("aaaa"));
+    let multi = String::from_utf8(xml.to_vec()).unwrap().replace(
+        "</component>",
+        "</component><component><name>Other</name></component>",
+    );
+    assert!(
+        providers::appstream::parse_releases(
+            format!("<components>{multi}</components>").as_bytes(),
+            &source(),
+            "x86_64",
+            false
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn legacy_images_and_malformed_headers_fail_gracefully() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("Legacy.AppImage");
+    fixture(&p, None, 62);
+    let mut data = fs::read(&p).unwrap();
+    data.resize(32774, 0);
+    data[10] = 1;
+    data[32769..32774].copy_from_slice(b"CD001");
+    fs::write(&p, &data).unwrap();
+    let m = metadata::inspect(&p, tmp.path(), "legacy").unwrap();
+    assert_eq!(m.format, 1);
+    assert!(!m.warnings.is_empty());
+    for length in [0, 1, 10, 63] {
+        fs::write(&p, &data[..length]).unwrap();
+        assert!(appimage::validate(&p).is_err());
+    }
+    data[10] = 2;
+    data[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+    fs::write(&p, data).unwrap();
+    assert!(appimage::validate(&p).is_err());
+}
+#[test]
+fn settings_and_storage_fail_closed_on_malformed_data() {
+    let mut cfg = appvault::config::Config::default();
+    assert!(cfg.auto_integrate);
+    assert!(cfg.auto_discover);
+    assert!(!cfg.auto_install);
+    cfg.directory = "relative".into();
+    assert!(cfg.validate().is_err());
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("db.json");
+    fs::write(&p, b"broken").unwrap();
+    assert!(appvault::storage::Database::load(&p).is_err());
+    assert_eq!(fs::read(&p).unwrap(), b"broken");
+}
+#[test]
+fn filesystem_monitor_is_nonrecursive_and_debounced() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir(tmp.path().join("nested")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let join = scanner::watch(
+        tmp.path(),
+        move || {
+            let _ = tx.send(());
+        },
+        stop.clone(),
+    )
+    .unwrap();
+    fs::write(tmp.path().join("nested/hidden.AppImage"), b"hidden").unwrap();
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(900))
+            .is_err()
+    );
+    for i in 0..10 {
+        fs::write(tmp.path().join("New.AppImage"), [i]).unwrap();
+    }
+    rx.recv_timeout(std::time::Duration::from_secs(4)).unwrap();
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(900))
+            .is_err()
+    );
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    join.join().unwrap();
+}

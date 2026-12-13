@@ -1,0 +1,423 @@
+use crate::{
+    config::Config,
+    model::{AppRecord, Release},
+};
+use anyhow::{Context, Result, ensure};
+use sha2::Digest;
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+#[derive(Clone, Debug, Default)]
+pub struct Progress {
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub bytes_per_second: f64,
+    pub phase: String,
+}
+pub fn modified_ns(m: &fs::Metadata) -> u128 {
+    m.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+pub struct AppLock {
+    _file: fs::File,
+}
+impl AppLock {
+    pub fn acquire(id: &str) -> Result<Self> {
+        let dir = crate::config::state_dir().join("locks");
+        fs::create_dir_all(&dir)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(format!("{id}.lock")))?;
+        fs2::FileExt::try_lock_exclusive(&file)
+            .context("This application already has an update or file operation in progress")?;
+        Ok(Self { _file: file })
+    }
+}
+fn assert_current(app: &AppRecord) -> Result<fs::Metadata> {
+    let m = fs::symlink_metadata(&app.path)?;
+    ensure!(
+        m.is_file() && !m.file_type().is_symlink(),
+        "Updating symbolic links is disabled; manage the original file explicitly"
+    );
+    ensure!(
+        m.nlink() == 1,
+        "File has multiple hard links; replacement would split them"
+    );
+    ensure!(
+        m.dev() == app.device
+            && m.ino() == app.inode
+            && m.len() == app.size
+            && modified_ns(&m) == app.modified_ns,
+        "Application changed since it was scanned; rescan before updating"
+    );
+    Ok(m)
+}
+/// Best-effort Linux process detection. No process is ever signalled.
+pub fn is_running(path: &Path) -> bool {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let Ok(procs) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for proc in procs.flatten() {
+        if !proc
+            .file_name()
+            .to_string_lossy()
+            .chars()
+            .all(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        if fs::read_link(proc.path().join("exe")).is_ok_and(|p| p == target) {
+            return true;
+        }
+        if let Ok(file) = fs::File::open(proc.path().join("environ")) {
+            let mut data = vec![];
+            let _ = file.take(1024 * 1024).read_to_end(&mut data);
+            use std::os::unix::ffi::OsStrExt;
+            if data
+                .split(|b| *b == 0)
+                .filter_map(|v| v.strip_prefix(b"APPIMAGE="))
+                .any(|v| Path::new(std::ffi::OsStr::from_bytes(v)) == target)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+pub fn backups(app: &AppRecord) -> Vec<PathBuf> {
+    let dir = backup_dir(app);
+    let mut out: Vec<_> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|s| s == "AppImage"))
+        .collect();
+    out.sort_by_key(|p| std::cmp::Reverse(p.file_name().map(|s| s.to_os_string())));
+    out
+}
+fn backup_dir(app: &AppRecord) -> PathBuf {
+    app.path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(".appvault-backups")
+        .join(&app.id)
+}
+pub fn install_validated(
+    app: &AppRecord,
+    mut staging: tempfile::NamedTempFile,
+    retention: usize,
+) -> Result<PathBuf> {
+    let original = assert_current(app)?;
+    ensure!(
+        !is_running(&app.path),
+        "Application appears to be running. Close it before updating."
+    );
+    let info = crate::appimage::validate(staging.path())?;
+    ensure!(
+        info.architecture == app.metadata.architecture,
+        "Replacement architecture differs from installed application"
+    );
+    // Parse the replacement filesystem before committing, not just its signature.
+    if info.format == 2 {
+        backhand::FilesystemReader::from_reader_with_offset(
+            std::io::BufReader::new(fs::File::open(staging.path())?),
+            info.offset,
+        )
+        .context("Replacement filesystem is malformed")?;
+    }
+    staging
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(
+            original.permissions().mode() & 0o777,
+        ))?;
+    staging.as_file_mut().flush()?;
+    staging.as_file().sync_all()?;
+    let dir = backup_dir(app);
+    fs::create_dir_all(&dir)?;
+    // A random suffix prevents overwriting a backup from the same clock tick.
+    let mut backup = tempfile::Builder::new()
+        .prefix(&format!(
+            "{}-",
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ))
+        .suffix(".AppImage")
+        .tempfile_in(&dir)?;
+    let mut src = fs::File::open(&app.path)?;
+    std::io::copy(&mut src, backup.as_file_mut())?;
+    backup
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(
+            original.permissions().mode() & 0o777,
+        ))?;
+    backup.as_file().sync_all()?;
+    assert_current(app)?;
+    ensure!(
+        !is_running(&app.path),
+        "Application started during update. Close it and retry."
+    );
+    let (_, backup_path) = backup.keep()?;
+    fs::File::open(&dir)?.sync_all()?;
+    // NamedTempFile is in the same directory/filesystem as the original. rename(2)
+    // replaces the directory entry atomically; the original is never pre-deleted.
+    staging.persist(&app.path).map_err(|e| {
+        anyhow::anyhow!(
+            "Replacement failed; backup retained at {}: {}",
+            backup_path.display(),
+            e.error
+        )
+    })?;
+    fs::File::open(app.path.parent().unwrap())?.sync_all()?;
+    for p in backups(app).into_iter().skip(retention.max(1)) {
+        if let Err(e) = fs::remove_file(&p) {
+            tracing::warn!(path=%p.display(),error=%e,"Could not prune old backup");
+        }
+    }
+    Ok(backup_path)
+}
+pub async fn update(
+    client: &reqwest::Client,
+    app: &AppRecord,
+    release: &Release,
+    config: &Config,
+    cancel: Arc<AtomicBool>,
+    progress: impl Fn(Progress) + Send + Sync + 'static,
+) -> Result<PathBuf> {
+    let _lock = AppLock::acquire(&app.id)?;
+    ensure!(
+        app.source.as_ref().is_some_and(|s| s.verified),
+        "Update source has not been confirmed"
+    );
+    crate::providers::https(&release.url)?;
+    assert_current(app)?;
+    ensure!(
+        !is_running(&app.path),
+        "Application appears to be running. Close it before updating."
+    );
+    let mut staging = tempfile::Builder::new()
+        .prefix(".appvault-download-")
+        .tempfile_in(app.path.parent().context("No application directory")?)?;
+    let response = tokio::select! {
+        r=client.get(&release.url).send() => r?,
+        _=wait_cancel(cancel.clone()) => anyhow::bail!("Download cancelled"),
+    }
+    .error_for_status()?;
+    let total = response.content_length().or(release.size);
+    const MAX: u64 = 16 * 1024 * 1024 * 1024;
+    ensure!(
+        total.is_none_or(|n| n <= MAX),
+        "Download exceeds 16 GiB safety limit"
+    );
+    let mut stream = response.bytes_stream();
+    use futures_util::StreamExt;
+    let mut sha256 = sha2::Sha256::new();
+    let mut sha1 = sha1::Sha1::new();
+    let mut downloaded = 0;
+    let start = Instant::now();
+    let mut last = Instant::now();
+    loop {
+        let next = tokio::select! {
+            r=tokio::time::timeout(std::time::Duration::from_secs(45),stream.next()) => r.context("Download stalled")?,
+            _=wait_cancel(cancel.clone()) => anyhow::bail!("Download cancelled"),
+        };
+        let Some(chunk) = next else {
+            break;
+        };
+        let chunk = chunk?;
+        downloaded += chunk.len() as u64;
+        ensure!(downloaded <= MAX, "Download exceeds 16 GiB safety limit");
+        staging.write_all(&chunk)?;
+        sha256.update(&chunk);
+        sha1.update(&chunk);
+        if last.elapsed().as_millis() > 80 {
+            progress(Progress {
+                downloaded,
+                total,
+                bytes_per_second: downloaded as f64 / start.elapsed().as_secs_f64().max(0.01),
+                phase: "Downloading".into(),
+            });
+            last = Instant::now();
+        }
+    }
+    ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");
+    ensure!(
+        total.is_none_or(|n| n == downloaded),
+        "Download length mismatch"
+    );
+    if let Some(expected) = &release.checksum {
+        let actual = match release.checksum_kind.as_deref() {
+            Some("sha256" | "sha-256") => hex::encode(sha256.finalize()),
+            Some("sha1" | "sha-1") => hex::encode(sha1.finalize()),
+            _ => anyhow::bail!("Unsupported checksum algorithm; refusing unchecked replacement"),
+        };
+        ensure!(
+            actual.eq_ignore_ascii_case(expected.trim()),
+            "Checksum mismatch; original application was retained"
+        );
+    }
+    let pinned = app
+        .source
+        .as_ref()
+        .and_then(|s| s.signing_fingerprint.clone());
+    let signature = if release.checksum.is_none() || pinned.is_some() {
+        if let Some(url) = &release.signature_url {
+            let data = tokio::select! {
+                r=crate::providers::bytes(client,url,1024*1024) => r?,
+                _=wait_cancel(cancel.clone()) => anyhow::bail!("Download cancelled"),
+            };
+            let mut sig = tempfile::NamedTempFile::new()?;
+            sig.write_all(&data)?;
+            Some(sig)
+        } else {
+            ensure!(
+                pinned.is_none(),
+                "No detached signature is available for the configured signing key"
+            );
+            None
+        }
+    } else {
+        None
+    };
+    progress(Progress {
+        downloaded,
+        total: Some(downloaded),
+        bytes_per_second: 0.,
+        phase: "Validating and saving backup".into(),
+    });
+    let app = app.clone();
+    let retention = config.backup_retention;
+    tokio::task::spawn_blocking(move || {
+        let _commit_lock = _lock;
+        ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");
+        if let Some(signature) = signature {
+            verify_signature(staging.path(), signature.path(), pinned.as_deref())?;
+        }
+        ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");
+        install_validated(&app, staging, retention)
+    })
+    .await?
+}
+
+pub fn signature_status_trusted(status: &str, pinned: Option<&str>) -> bool {
+    let valid: Vec<_> = status
+        .lines()
+        .filter_map(|line| line.strip_prefix("[GNUPG:] VALIDSIG "))
+        .collect();
+    if let Some(pin) = pinned {
+        let pin = pin.split_whitespace().collect::<String>().to_uppercase();
+        if ![40, 64].contains(&pin.len()) || !pin.chars().all(|c| c.is_ascii_hexdigit()) {
+            return false;
+        }
+        valid.iter().any(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&pin))
+                || line
+                    .split_whitespace()
+                    .last()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&pin))
+        })
+    } else {
+        !valid.is_empty()
+            && status.lines().any(|line| {
+                line.starts_with("[GNUPG:] TRUST_FULLY")
+                    || line.starts_with("[GNUPG:] TRUST_ULTIMATE")
+            })
+    }
+}
+fn verify_signature(image: &Path, signature: &Path, pinned: Option<&str>) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let mut log = tempfile::tempfile()?;
+    let mut child = Command::new("gpg")
+        .args([
+            "--no-options",
+            "--batch",
+            "--no-auto-key-retrieve",
+            "--no-auto-key-import",
+            "--status-fd=1",
+            "--verify",
+        ])
+        .arg(signature)
+        .arg(image)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Signature verification requires GnuPG (gpg) and a trusted publisher key")?;
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() > std::time::Duration::from_secs(15) {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("Signature verifier timed out");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    use std::io::{Seek, SeekFrom};
+    log.seek(SeekFrom::Start(0))?;
+    let mut text = String::new();
+    log.take(1024 * 1024).read_to_string(&mut text)?;
+    ensure!(
+        status.success() && signature_status_trusted(&text, pinned),
+        "Signature could not be verified against a trusted key. Import and verify the publisher key yourself, then configure its full fingerprint."
+    );
+    Ok(())
+}
+async fn wait_cancel(cancel: Arc<AtomicBool>) {
+    while !cancel.load(Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+pub fn rollback(app: &AppRecord, config: &Config) -> Result<PathBuf> {
+    let _lock = AppLock::acquire(&app.id)?;
+    let previous = backups(app)
+        .first()
+        .context("No backup is available")?
+        .clone();
+    let mut stage =
+        tempfile::NamedTempFile::new_in(app.path.parent().context("No application directory")?)?;
+    std::io::copy(&mut fs::File::open(previous)?, stage.as_file_mut())?;
+    install_validated(app, stage, config.backup_retention)
+}
+pub fn remove(app: &AppRecord) -> Result<()> {
+    let _lock = AppLock::acquire(&app.id)?;
+    assert_current(app)?;
+    ensure!(
+        !is_running(&app.path),
+        "Close the application before removing it"
+    );
+    // Only explicitly confirmed by the UI. Other managers' desktop entries remain.
+    fs::remove_file(&app.path)?;
+    for entry in &app.desktop_entries {
+        if crate::desktop::is_owned(entry) {
+            crate::desktop::remove_owned(entry)?;
+        }
+    }
+    Ok(())
+}

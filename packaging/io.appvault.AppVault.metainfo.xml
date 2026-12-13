@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.appvault.AppVault</id>
+  <name>AppVault</name>
+  <summary>A native manager for your existing AppImages</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <launchable type="desktop-id">appvault.desktop</launchable>
+  <description><p>Discover, inspect, integrate, launch and safely update AppImages without moving them from their original locations.</p></description>
+  <releases><release version="0.1.0" date="2026-12-13"/></releases>
+  <provides><binary>appvault</binary></provides>
+</component>
