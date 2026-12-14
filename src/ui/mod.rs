@@ -1,3 +1,8 @@
+mod branding;
+mod theme;
+
+pub use branding::icon_data;
+
 use crate::{
     config::Config,
     model::{AppRecord, SourceKind, UpdateSource, UpdateState},
@@ -7,8 +12,10 @@ use crate::{
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     time::{Duration, Instant},
 };
+use theme::ButtonKind;
 
 const ACCENT: Color32 = Color32::from_rgb(64, 184, 145);
 #[derive(Clone, Copy, PartialEq)]
@@ -52,9 +59,10 @@ impl Sort {
     }
 }
 enum Confirm {
-    Remove(AppRecord),
+    Remove(AppRecord, Vec<PathBuf>),
     Rollback(AppRecord),
     Executable(AppRecord),
+    Download(AppRecord),
 }
 struct SourceEditor {
     release_tag: String,
@@ -68,6 +76,77 @@ struct SourceEditor {
     checksum: String,
     verified: bool,
 }
+impl SourceEditor {
+    fn for_app(app: &AppRecord) -> Self {
+        let s = app.source.clone().unwrap_or(UpdateSource {
+            kind: SourceKind::Direct,
+            url: String::new(),
+            verified: false,
+            asset_pattern: String::new(),
+            version: None,
+            checksum: None,
+            release_tag: None,
+            signing_fingerprint: None,
+        });
+        Self {
+            id: app.id.clone(),
+            release_tag: s.release_tag.unwrap_or_default(),
+            fingerprint: s.signing_fingerprint.unwrap_or_default(),
+            name: app.metadata.name.clone(),
+            kind: s.kind,
+            url: s.url,
+            pattern: s.asset_pattern,
+            version: s.version.unwrap_or_default(),
+            checksum: s.checksum.unwrap_or_default(),
+            verified: s.verified,
+        }
+    }
+
+    fn value(&self) -> anyhow::Result<UpdateSource> {
+        crate::providers::https(self.url.trim())?;
+        let kind = self.effective_kind();
+        let checksum = self.checksum.trim();
+        anyhow::ensure!(
+            kind != SourceKind::Direct
+                || checksum.is_empty()
+                || (checksum.len() == 64 && checksum.chars().all(|c| c.is_ascii_hexdigit())),
+            "SHA-256 must contain exactly 64 hexadecimal characters"
+        );
+        let fingerprint = self.fingerprint.split_whitespace().collect::<String>();
+        anyhow::ensure!(
+            fingerprint.is_empty()
+                || ([40, 64].contains(&fingerprint.len())
+                    && fingerprint.chars().all(|c| c.is_ascii_hexdigit())),
+            "Enter the full signing key fingerprint"
+        );
+        Ok(UpdateSource {
+            kind: kind.clone(),
+            url: if kind == SourceKind::GitHub {
+                crate::providers::github::repository_url(self.url.trim())?.to_string()
+            } else {
+                self.url.trim().into()
+            },
+            verified: self.verified,
+            asset_pattern: self.pattern.trim().into(),
+            version: (matches!(kind, SourceKind::Direct | SourceKind::Zsync)
+                && !self.version.trim().is_empty())
+            .then(|| self.version.trim().into()),
+            checksum: (kind == SourceKind::Direct && !checksum.is_empty()).then(|| checksum.into()),
+            release_tag: (kind == SourceKind::GitHub && !self.release_tag.trim().is_empty())
+                .then(|| self.release_tag.trim().into()),
+            signing_fingerprint: (!fingerprint.is_empty()).then_some(fingerprint),
+        })
+    }
+    fn effective_kind(&self) -> SourceKind {
+        if self.kind == SourceKind::Direct
+            && crate::providers::github::repository_url(self.url.trim()).is_ok()
+        {
+            SourceKind::GitHub
+        } else {
+            self.kind.clone()
+        }
+    }
+}
 pub struct AppVault {
     backend: Backend,
     config: Config,
@@ -80,6 +159,7 @@ pub struct AppVault {
     scanning: bool,
     progress: HashMap<String, Progress>,
     textures: HashMap<String, egui::TextureHandle>,
+    brand_icon: egui::TextureHandle,
     requested: HashSet<String>,
     source: Option<SourceEditor>,
     confirm: Option<Confirm>,
@@ -90,6 +170,7 @@ pub struct AppVault {
 }
 impl AppVault {
     pub fn new(cc: &eframe::CreationContext<'_>, config: Config) -> anyhow::Result<Self> {
+        let brand_icon = branding::texture(&cc.egui_ctx)?;
         let ctx = cc.egui_ctx.clone();
         let backend = Backend::start(config.clone(), move || ctx.request_repaint())?;
         let directory = config.directory.to_string_lossy().into_owned();
@@ -105,6 +186,7 @@ impl AppVault {
             scanning: false,
             progress: HashMap::new(),
             textures: HashMap::new(),
+            brand_icon,
             requested: HashSet::new(),
             source: None,
             confirm: None,
@@ -133,41 +215,7 @@ impl AppVault {
             "light" => egui::ThemePreference::Light,
             _ => egui::ThemePreference::System,
         });
-        let mut style = (*ctx.global_style()).clone();
-        style.spacing.item_spacing = Vec2::new(10., 10.);
-        style.spacing.button_padding = Vec2::new(13., 8.);
-        style.spacing.interact_size.y = 34.;
-        style
-            .text_styles
-            .insert(egui::TextStyle::Heading, egui::FontId::proportional(27.));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, egui::FontId::proportional(14.));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, egui::FontId::proportional(14.));
-        style.animation_time = if self.config.animations { 0.13 } else { 0. };
-        let dark = style.visuals.dark_mode;
-        style.visuals.selection.bg_fill = ACCENT.gamma_multiply(if dark { 0.4 } else { 0.22 });
-        style.visuals.selection.stroke = Stroke::new(1., ACCENT);
-        style.visuals.panel_fill = if dark {
-            Color32::from_rgb(19, 23, 30)
-        } else {
-            Color32::from_rgb(247, 249, 250)
-        };
-        style.visuals.window_fill = if dark {
-            Color32::from_rgb(27, 32, 41)
-        } else {
-            Color32::WHITE
-        };
-        for v in [
-            &mut style.visuals.widgets.inactive,
-            &mut style.visuals.widgets.hovered,
-            &mut style.visuals.widgets.active,
-        ] {
-            v.corner_radius = egui::CornerRadius::same(8);
-        }
-        ctx.set_global_style(style);
+        ctx.all_styles_mut(|style| theme::apply(style, self.config.animations));
     }
     fn events(&mut self, ctx: &egui::Context) {
         while let Ok(e) = self.backend.rx.try_recv() {
@@ -238,10 +286,8 @@ impl AppVault {
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(16, 24))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    logo(ui, 32.);
-                    ui.label(RichText::new("AppVault").strong().size(23.));
-                });
+                ui.spacing_mut().item_spacing.y = 6.;
+                logo(ui, &self.brand_icon, 64.);
                 ui.add_space(8.);
                 ui.label(
                     RichText::new("YOUR APPIMAGES, IN ONE PLACE")
@@ -270,25 +316,12 @@ impl AppVault {
                             _ => false,
                         })
                         .count();
-                    let active = self.page == p;
-                    let text = format!(
-                        "{}   {count}",
-                        match p {
-                            Page::Integrated => "Integrated",
-                            Page::Unknown => "Unknown sources",
-                            _ => p.label(),
-                        }
-                    );
-                    let r = ui.add_sized(
-                        [204., 40.],
-                        egui::Button::new(RichText::new(text).color(if active {
-                            ACCENT
-                        } else {
-                            ui.visuals().text_color()
-                        }))
-                        .selected(active)
-                        .frame(active),
-                    );
+                    let label = match p {
+                        Page::Integrated => "Integrated",
+                        Page::Unknown => "Unknown sources",
+                        _ => p.label(),
+                    };
+                    let r = theme::navigation(ui, label, Some(count), self.page == p);
                     if r.clicked() {
                         self.page = p;
                     }
@@ -296,15 +329,7 @@ impl AppVault {
                 ui.add_space(24.);
                 ui.separator();
                 ui.add_space(8.);
-                if ui
-                    .add_sized(
-                        [204., 40.],
-                        egui::Button::new("Settings")
-                            .selected(self.page == Page::Settings)
-                            .frame(self.page == Page::Settings),
-                    )
-                    .clicked()
-                {
+                if theme::navigation(ui, "Settings", None, self.page == Page::Settings).clicked() {
                     self.page = Page::Settings;
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
@@ -327,28 +352,43 @@ impl AppVault {
             });
     }
     fn toolbar_actions(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Check for updates").clicked() {
+        if theme::action(ui, "Check for updates", ButtonKind::Primary, true).clicked() {
             self.backend.send(Command::Check(None));
         }
-        if ui
-            .add_enabled(!self.scanning, egui::Button::new("Rescan"))
-            .clicked()
-        {
+        if theme::action(ui, "Rescan", ButtonKind::Quiet, !self.scanning).clicked() {
             self.backend.send(Command::Scan(false));
         }
     }
     fn view_controls(&mut self, ui: &mut egui::Ui) {
-        if ui.selectable_label(!self.config.grid, "List").clicked() {
+        if ui
+            .add(
+                egui::Button::selectable(!self.config.grid, "List")
+                    .frame_when_inactive(false)
+                    .min_size(Vec2::new(46., 32.)),
+            )
+            .clicked()
+        {
             self.config.grid = false;
             self.backend.send(Command::SaveConfig(self.config.clone()));
         }
-        if ui.selectable_label(self.config.grid, "Grid").clicked() {
+        if ui
+            .add(
+                egui::Button::selectable(self.config.grid, "Grid")
+                    .frame_when_inactive(false)
+                    .min_size(Vec2::new(46., 32.)),
+            )
+            .clicked()
+        {
             self.config.grid = true;
             self.backend.send(Command::SaveConfig(self.config.clone()));
         }
-        if ui
-            .small_button(if self.descending { "Desc" } else { "Asc" })
-            .clicked()
+        if theme::action(
+            ui,
+            if self.descending { "Desc" } else { "Asc" },
+            ButtonKind::Secondary,
+            true,
+        )
+        .clicked()
         {
             self.descending = !self.descending;
         }
@@ -404,7 +444,7 @@ impl AppVault {
                         if !narrow {
                             ui.label("Keep your applications fresh.");
                         }
-                        if ui.button("Update all").clicked() {
+                        if theme::action(ui, "Update all", ButtonKind::Primary, true).clicked() {
                             self.backend.send(Command::UpdateAll);
                         }
                     });
@@ -476,11 +516,15 @@ impl AppVault {
     }
     fn library(&mut self, ui: &mut egui::Ui) {
         self.toolbar(ui);
+        if self.page == Page::Unknown {
+            ui.label("Select Add source or Edit source on an application to enter its download URL or release repository.");
+            ui.add_space(10.);
+        }
         let apps = self.filtered();
         if apps.is_empty() {
             ui.add_space(70.);
             ui.vertical_centered(|ui| {
-                logo(ui, 64.);
+                logo(ui, &self.brand_icon, 64.);
                 ui.add_space(20.);
                 ui.label(
                     RichText::new(if self.scanning {
@@ -577,15 +621,16 @@ impl AppVault {
             egui::Id::unique(("card-hover", &app.id)),
             ui.rect_contains_pointer(ui.available_rect_before_wrap()),
         );
-        let fill = ui.visuals().window_fill;
+        let palette = theme::Palette::of(ui);
+        let fill = palette.surface;
         let frame = egui::Frame::new()
             .fill(fill.gamma_multiply(1. + hover * 0.06))
             .stroke(Stroke::new(
                 1.,
                 if selected {
-                    ACCENT
+                    palette.accent
                 } else {
-                    ui.visuals().widgets.noninteractive.bg_stroke.color
+                    palette.border
                 },
             ))
             .corner_radius(12)
@@ -597,7 +642,7 @@ impl AppVault {
                 ui.horizontal(|ui| {
                     self.icon(ui, app, self.config.icon_size);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        ui.menu_button("•••", |ui| self.context_menu(ui, app));
+                        theme::overflow(ui, |ui| self.context_menu(ui, app));
                     });
                 });
                 ui.add_space(7.);
@@ -668,9 +713,9 @@ impl AppVault {
         r.response.context_menu(|ui| {
             self.context_menu(ui, app);
         });
-        if r.response.interact(egui::Sense::click()).clicked() {
-            self.selected = Some(app.id.clone());
-        }
+        // Do not place a clickable overlay over the completed frame: it steals
+        // pointer events from Launch, Add source, and the card's other buttons.
+        // The application name already opens the details panel.
     }
     fn download_or_actions(&mut self, ui: &mut egui::Ui, app: &AppRecord) {
         if let Some(p) = self.progress.get(&app.id).cloned() {
@@ -705,15 +750,49 @@ impl AppVault {
             );
         } else {
             ui.horizontal(|ui| {
-                if ui.button("Launch").clicked() {
+                let launch_kind = if app.update_state == UpdateState::Available {
+                    ButtonKind::Secondary
+                } else {
+                    ButtonKind::Primary
+                };
+                if theme::action(ui, "Launch", launch_kind, true).clicked() {
                     self.launch(app);
                 }
                 if app.update_state == UpdateState::Available
-                    && ui
-                        .add(egui::Button::new(RichText::new("Update").color(ACCENT)))
-                        .clicked()
+                    && theme::action(ui, "Update", ButtonKind::Primary, true).clicked()
                 {
                     self.backend.send(Command::Update(app.id.clone()));
+                }
+                if app.source.as_ref().is_none_or(|s| !s.verified) {
+                    if theme::action(
+                        ui,
+                        if app.source.is_some() {
+                            "Edit source"
+                        } else {
+                            "Add source"
+                        },
+                        ButtonKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.edit_source(app);
+                    }
+                } else if app.update_state != UpdateState::Available
+                    && theme::action(
+                        ui,
+                        "Download…",
+                        ButtonKind::Secondary,
+                        crate::providers::retry_ready(app, crate::updater::now()),
+                    )
+                    .on_hover_text(
+                        app.error
+                            .as_deref()
+                            .unwrap_or("Download and replace from the confirmed source"),
+                    )
+                    .clicked()
+                {
+                    self.confirm = Some(Confirm::Download(app.clone()));
                 }
             });
         }
@@ -748,7 +827,7 @@ impl AppVault {
             .button(RichText::new("Remove application…").color(Color32::from_rgb(223, 106, 102)))
             .clicked()
         {
-            self.confirm = Some(Confirm::Remove(app.clone()));
+            self.confirm = Some(Confirm::Remove(app.clone(), Vec::new()));
             ui.close();
         }
     }
@@ -893,34 +972,13 @@ impl AppVault {
                         )
                         .clicked()
                     {
-                        self.confirm = Some(Confirm::Remove(app.clone()));
+                        self.confirm = Some(Confirm::Remove(app.clone(), Vec::new()));
                     }
                 });
         });
     }
     fn edit_source(&mut self, app: &AppRecord) {
-        let s = app.source.clone().unwrap_or(UpdateSource {
-            kind: SourceKind::GitHub,
-            url: String::new(),
-            verified: false,
-            asset_pattern: String::new(),
-            version: None,
-            checksum: None,
-            release_tag: None,
-            signing_fingerprint: None,
-        });
-        self.source = Some(SourceEditor {
-            id: app.id.clone(),
-            release_tag: s.release_tag.unwrap_or_default(),
-            fingerprint: s.signing_fingerprint.unwrap_or_default(),
-            name: app.metadata.name.clone(),
-            kind: s.kind,
-            url: s.url,
-            pattern: s.asset_pattern,
-            version: s.version.unwrap_or_default(),
-            checksum: s.checksum.unwrap_or_default(),
-            verified: s.verified,
-        });
+        self.source = Some(SourceEditor::for_app(app));
     }
     fn settings(&mut self, ui: &mut egui::Ui) {
         ui.heading("Settings");
@@ -1005,12 +1063,7 @@ impl AppVault {
                 self.backend.send(Command::ClearCache);
             }
             ui.add_space(24.);
-            if ui
-                .add(egui::Button::new(
-                    RichText::new("Save settings").strong().color(ACCENT),
-                ))
-                .clicked()
-            {
+            if theme::action(ui, "Save settings", ButtonKind::Primary, true).clicked() {
                 let expanded = if self.directory == "~" {
                     crate::config::home()
                 } else if let Some(rest) = self.directory.strip_prefix("~/") {
@@ -1036,51 +1089,112 @@ impl AppVault {
         if let Some(mut source) = self.source.take() {
             let mut open = true;
             let mut close = false;
-            egui::Window::new(format!("Update source · {}",source.name)).open(&mut open).collapsible(false).resizable(false).vscroll(true).default_width(500.).show(ctx,|ui| {
-                ui.label("Use a repository or download endpoint published by the application’s developer.");
-                egui::ComboBox::from_id_salt("provider").selected_text(kind_label(&source.kind)).show_ui(ui,|ui| {
-                    for k in [SourceKind::GitHub,SourceKind::GitLab,SourceKind::Zsync,SourceKind::Direct,SourceKind::AppStream] {let label=kind_label(&k);ui.selectable_value(&mut source.kind,k,label);}
-                });
-                ui.label("HTTPS URL");ui.add_sized([480.,34.],egui::TextEdit::singleline(&mut source.url).hint_text("https://github.com/owner/repository"));
-                if matches!(source.kind,SourceKind::GitHub|SourceKind::GitLab|SourceKind::AppStream) {
-                    ui.label("Release asset pattern (optional; * and ? supported)");ui.text_edit_singleline(&mut source.pattern);
-                }
-                if matches!(source.kind,SourceKind::Direct|SourceKind::Zsync) {ui.label("Available version (required for direct downloads)");ui.text_edit_singleline(&mut source.version);}
-                if source.kind==SourceKind::Direct {ui.label("SHA-256 checksum (optional)");ui.text_edit_singleline(&mut source.checksum);}
-                if source.kind==SourceKind::GitHub {ui.label("Release tag (optional; leave empty for newest eligible release)");ui.text_edit_singleline(&mut source.release_tag);}
-                ui.label("Trusted signing key fingerprint (optional; key must be in your GPG keyring)");ui.text_edit_singleline(&mut source.fingerprint);
-                ui.add_space(8.);ui.checkbox(&mut source.verified,"I have verified that this is the official update source");
-                ui.label(RichText::new("Unconfirmed sources are saved but never contacted or downloaded.").small().weak());
-                ui.add_space(12.);ui.horizontal(|ui| {
-                    if ui.button("Save source").clicked() {
-                        match crate::providers::https(source.url.trim()) {
-                            Ok(_)=> {
-                                self.backend.send(Command::SetSource(source.id.clone(),Some(UpdateSource{release_tag:(!source.release_tag.trim().is_empty()).then(||source.release_tag.trim().into()),signing_fingerprint:(!source.fingerprint.trim().is_empty()).then(||source.fingerprint.split_whitespace().collect::<String>()),kind:source.kind.clone(),url:source.url.trim().into(),verified:source.verified,asset_pattern:source.pattern.trim().into(),version:if source.version.trim().is_empty() {None}else {Some(source.version.trim().into())},checksum:if source.checksum.trim().is_empty() {None}else {Some(source.checksum.trim().into())}})));close=true;
-                            },Err(e)=>self.toast=Some((e.to_string(),true,Instant::now())),
+            egui::Window::new(format!("Update source · {}", source.name))
+                .open(&mut open).collapsible(false).resizable(false).vscroll(true).default_width(500.).default_height(560.)
+                .show(ctx, |ui| {
+                    ui.label("Enter an official AppImage download URL or choose a release provider.");
+                    egui::ComboBox::from_id_salt("provider").selected_text(kind_label(&source.kind)).show_ui(ui, |ui| {
+                        for kind in [SourceKind::Direct,SourceKind::GitHub,SourceKind::GitLab,SourceKind::Zsync,SourceKind::AppStream] {
+                            let label=kind_label(&kind);ui.selectable_value(&mut source.kind,kind,label);
+                        }
+                    });
+                    ui.label(if source.kind==SourceKind::Direct {"AppImage download URL"}else {"Source URL"});
+                    let hint=if source.kind==SourceKind::GitHub {"https://github.com/owner/repository"}else {"https://example.org/download/linux"};
+                    let edited=ui.add_sized([480.,34.],egui::TextEdit::singleline(&mut source.url).hint_text(hint));
+                    if edited.changed() && source.kind==SourceKind::Direct && source.effective_kind()==SourceKind::GitHub {
+                        source.kind=SourceKind::GitHub;source.version.clear();source.checksum.clear();
+                    }
+                    if source.kind==SourceKind::GitHub {
+                        ui.label(RichText::new("Save this repository once. Future checks find the newest compatible AppImage automatically.").small().color(ACCENT));
+                    }
+                    if source.kind==SourceKind::Direct {
+                        ui.label(RichText::new("Paste an AppImage download link, or a GitHub repository / Releases link to follow future versions automatically.").small().weak());
+                    }
+                    if matches!(source.kind,SourceKind::GitHub|SourceKind::GitLab|SourceKind::AppStream) {
+                        ui.label("Release asset pattern (optional; * and ? supported)");ui.text_edit_singleline(&mut source.pattern);
+                    }
+                    if matches!(source.kind,SourceKind::Direct|SourceKind::Zsync) {
+                        ui.label("Available version (optional)");ui.text_edit_singleline(&mut source.version);
+                        ui.label(RichText::new("Without comparable versions, use Download manually. Automatic updates stay disabled for this application.").small().weak());
+                    }
+                    if source.kind==SourceKind::Direct {ui.label("SHA-256 checksum (optional)");ui.text_edit_singleline(&mut source.checksum);}
+                    egui::CollapsingHeader::new("Advanced options").show(ui,|ui| {
+                        if source.kind==SourceKind::GitHub {ui.label("Release tag (optional)");ui.text_edit_singleline(&mut source.release_tag);}
+                        ui.label("Trusted signing key fingerprint (optional; key must be in your GPG keyring)");ui.text_edit_singleline(&mut source.fingerprint);
+                    });
+                    ui.checkbox(&mut source.verified,"I have verified that this is the official update source");
+                    ui.label(RichText::new("Sources are remembered locally. Unconfirmed sources are never contacted.").small().weak());
+                    let mut save=false;let mut download=false;
+                    ui.horizontal_wrapped(|ui| {
+                        save=theme::action(ui,"Save source",ButtonKind::Secondary,true).clicked();
+                        download=theme::action(ui,"Save and download…",ButtonKind::Primary,source.verified).clicked();
+                        if ui.button("Remove source").clicked() {self.backend.send(Command::SetSource(source.id.clone(),None));close=true;}
+                        if ui.button("Cancel").clicked() {close=true;}
+                    });
+                    if save || download {
+                        match source.value() {
+                            Ok(value)=> {
+                                self.backend.send(Command::SetSource(source.id.clone(),Some(value.clone())));
+                                if download && let Some(app)=self.apps.iter().find(|a|a.id==source.id) {
+                                    let mut app=app.clone();app.source=Some(value);self.confirm=Some(Confirm::Download(app));
+                                }
+                                close=true;
+                            },
+                            Err(error)=>{ui.colored_label(Color32::from_rgb(223,106,102),error.to_string());self.toast=Some((error.to_string(),true,Instant::now()));}
                         }
                     }
-                    if ui.button("Remove source").clicked() {self.backend.send(Command::SetSource(source.id.clone(),None));close=true;}
-                    if ui.button("Cancel").clicked() {close=true;}
                 });
-            });
             if open && !close {
                 self.source = Some(source);
             }
         }
-        if let Some(confirm) = self.confirm.take() {
+        if let Some(mut confirm) = self.confirm.take() {
             let mut open = true;
             let mut keep = true;
-            let (title, app) = match &confirm {
-                Confirm::Remove(a) => ("Remove application?", a),
-                Confirm::Rollback(a) => ("Restore previous version?", a),
-                Confirm::Executable(a) => ("Make executable and launch?", a),
+            let title = match &confirm {
+                Confirm::Remove(..) => "Remove application?",
+                Confirm::Rollback(_) => "Restore previous version?",
+                Confirm::Executable(_) => "Make executable and launch?",
+                Confirm::Download(_) => "Download and replace application?",
             };
             egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).default_width(420.).show(ctx,|ui| {
+                let app = match &confirm {
+                    Confirm::Remove(a, _) | Confirm::Rollback(a) | Confirm::Executable(a) | Confirm::Download(a) => a,
+                };
                 ui.label(RichText::new(&app.metadata.name).strong());ui.label(app.path.display().to_string());
-                ui.label(match confirm {Confirm::Remove(_)=>"This deletes the AppImage and unchanged desktop entries created by AppVault. Backups and entries managed by other tools are retained.",Confirm::Rollback(_)=>"Restore the newest backup at the same path. The current file will also be backed up.",Confirm::Executable(_)=>"This adds the owner execute permission and runs the application. Only launch applications you trust."});
+                if let Confirm::Download(a)=&confirm {
+                    if let Some(source)=&a.source {ui.label(format!("Source: {}",source.url));}
+                    ui.label("Version comparison may be unavailable. This downloads the selected source, validates the AppImage and architecture, keeps a backup, and replaces this file at the same path.");
+                }
+                ui.label(match &confirm {Confirm::Download(_)=>"The downloaded application will not be launched automatically.",Confirm::Remove(..)=>"This deletes the AppImage and unchanged desktop entries created by AppVault. Backups are kept.",Confirm::Rollback(_)=>"Restore the newest backup at the same path. The current file will also be backed up.",Confirm::Executable(_)=>"This adds the owner execute permission and runs the application. Only launch applications you trust."});
+                if let Confirm::Remove(app, selected) = &mut confirm {
+                    let external: Vec<_> = app.desktop_entries.iter()
+                        .filter(|p| !app.managed_desktop_entries.contains(p)).collect();
+                    if !app.managed_desktop_entries.is_empty() {
+                        ui.add_space(8.);
+                        ui.label(RichText::new("AppVault desktop entries will also be removed:").small());
+                        for entry in &app.managed_desktop_entries {
+                            ui.label(RichText::new(entry.display().to_string()).small().weak());
+                        }
+                    }
+                    if !external.is_empty() {
+                        ui.add_space(8.);
+                        ui.label("Also remove these related desktop entries?");
+                        ui.label(RichText::new("Created by another tool or changed outside AppVault. Select each entry you want to delete.").small().weak());
+                        egui::ScrollArea::vertical().id_salt("remove-desktop-entries").max_height(180.).show(ui, |ui| {
+                            for entry in external {
+                                let mut checked = selected.contains(entry);
+                                if ui.checkbox(&mut checked, entry.display().to_string()).changed() {
+                                    if checked { selected.push(entry.clone()); }
+                                    else { selected.retain(|p| p != entry); }
+                                }
+                            }
+                        });
+                    }
+                }
                 ui.add_space(12.);ui.horizontal(|ui| {
-                    if ui.button(match confirm {Confirm::Remove(_)=>"Delete AppImage",Confirm::Rollback(_)=>"Restore backup",Confirm::Executable(_)=>"Make executable and launch"}).clicked() {
-                        self.backend.send(match &confirm {Confirm::Remove(a)=>Command::Remove(a.id.clone()),Confirm::Rollback(a)=>Command::Rollback(a.id.clone()),Confirm::Executable(a)=>Command::Launch(a.id.clone(),true)});keep=false;
+                    if ui.button(match &confirm {Confirm::Download(_)=>"Download and replace",Confirm::Remove(..)=>"Remove application and selected entries",Confirm::Rollback(_)=>"Restore backup",Confirm::Executable(_)=>"Make executable and launch"}).clicked() {
+                        self.backend.send(match &confirm {Confirm::Download(a)=>Command::Download(a.id.clone(),a.source.clone().expect("Download confirmation requires a verified source")),Confirm::Remove(a, entries)=>Command::Remove(a.id.clone(),entries.clone()),Confirm::Rollback(a)=>Command::Rollback(a.id.clone()),Confirm::Executable(a)=>Command::Launch(a.id.clone(),true)});keep=false;
                     }
                     if ui.button("Cancel").clicked() {keep=false;}
                 });
@@ -1155,7 +1269,9 @@ impl eframe::App for AppVault {
                 });
             });
         });
+        let palette = theme::Palette::of(ui);
         egui::Panel::left("navigation")
+            .frame(egui::Frame::new().fill(palette.sidebar).inner_margin(8))
             .exact_size(240.)
             .resizable(false)
             .show(ui, |ui| self.sidebar(ui));
@@ -1227,37 +1343,110 @@ pub fn size_label(bytes: u64) -> String {
     }
 }
 fn status(ui: &mut egui::Ui, app: &AppRecord) {
-    let color = match app.update_state {
-        UpdateState::Available | UpdateState::UpToDate => ACCENT,
-        UpdateState::Failed => Color32::from_rgb(223, 106, 102),
-        _ => ui.visuals().weak_text_color(),
+    // Recognize legacy saved errors too, so users immediately see why an old
+    // generic failure happened before its next check refreshes the record.
+    let limited = app.update_state == UpdateState::RateLimited
+        || app
+            .error
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("rate limit"));
+    let color = if limited {
+        Color32::from_rgb(222, 171, 75)
+    } else {
+        match app.update_state {
+            UpdateState::Available | UpdateState::UpToDate => ACCENT,
+            UpdateState::Failed => Color32::from_rgb(223, 106, 102),
+            _ => ui.visuals().weak_text_color(),
+        }
     };
-    let label = match app.update_state {
-        UpdateState::NotConfigured => "No update source",
-        UpdateState::NeedsConfirmation => "Confirm source",
-        UpdateState::UnknownVersion => "Unknown version",
-        UpdateState::Checking => "Checking…",
-        _ => app.update_state.label(),
+    let label = if limited {
+        if app
+            .source
+            .as_ref()
+            .is_some_and(|s| s.kind == SourceKind::GitHub)
+        {
+            "GitHub rate limited"
+        } else {
+            "Rate limited"
+        }
+    } else {
+        match app.update_state {
+            UpdateState::NotConfigured => "No update source",
+            UpdateState::NeedsConfirmation => "Confirm source",
+            UpdateState::UnknownVersion => "Unknown version",
+            UpdateState::Checking => "Checking…",
+            _ => app.update_state.label(),
+        }
     };
     ui.label(RichText::new(label).size(10.).color(color))
-        .on_hover_text(app.update_state.label());
+        .on_hover_text(
+            app.error
+                .as_deref()
+                .unwrap_or_else(|| app.update_state.label()),
+        );
 }
-fn logo(ui: &mut egui::Ui, size: f32) {
-    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(r, egui::CornerRadius::same((size * 0.25) as u8), ACCENT);
-    let inner = r.shrink(size * 0.25);
-    p.rect_stroke(
-        inner,
-        3,
-        Stroke::new(size * 0.055, Color32::WHITE),
-        egui::StrokeKind::Inside,
-    );
-    p.line_segment(
-        [
-            egui::pos2(inner.left() + size * 0.1, inner.center().y),
-            egui::pos2(inner.right() - size * 0.1, inner.center().y),
-        ],
-        Stroke::new(size * 0.055, Color32::WHITE),
-    );
+fn logo(ui: &mut egui::Ui, texture: &egui::TextureHandle, size: f32) {
+    ui.add(
+        egui::Image::new(texture)
+            .fit_to_exact_size(Vec2::splat(size))
+            .alt_text("AppVault"),
+    )
+    .on_hover_text("AppVault");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn source_editor_starts_with_a_download_url_and_optional_version() {
+        let mut editor = SourceEditor::for_app(&AppRecord::default());
+        assert_eq!(editor.kind, SourceKind::Direct);
+        editor.url = "https://example.org/download?linux=1".into();
+        editor.verified = true;
+        let saved = editor.value().unwrap();
+        assert_eq!(saved.version, None);
+        assert!(saved.verified);
+        editor.checksum = "not-a-sha256".into();
+        assert!(editor.value().is_err());
+        editor.checksum.clear();
+        editor.url = "http://example.org/download".into();
+        assert!(editor.value().is_err());
+    }
+    #[test]
+    fn editing_a_source_preserves_provider_and_saved_values() {
+        let source = UpdateSource {
+            kind: SourceKind::GitHub,
+            url: "https://github.com/owner/repo".into(),
+            verified: true,
+            asset_pattern: "*-x86_64.AppImage".into(),
+            version: None,
+            checksum: None,
+            release_tag: Some("v2.0".into()),
+            signing_fingerprint: None,
+        };
+        let app = AppRecord {
+            source: Some(source.clone()),
+            ..Default::default()
+        };
+        assert_eq!(SourceEditor::for_app(&app).value().unwrap(), source);
+    }
+}
+
+#[cfg(test)]
+mod dynamic_source_tests {
+    use super::*;
+    #[test]
+    fn pasted_repository_link_becomes_a_dynamic_github_source() {
+        let mut editor = SourceEditor::for_app(&AppRecord::default());
+        editor.url = "https://github.com/jub0t/Concat/releases/latest".into();
+        editor.version = "0.2.14".into();
+        let source = editor.value().unwrap();
+        assert_eq!(source.kind, SourceKind::GitHub);
+        assert_eq!(source.url, "https://github.com/jub0t/Concat");
+        assert!(source.version.is_none());
+        assert!(source.release_tag.is_none());
+        editor.url =
+            "https://github.com/jub0t/Concat/releases/download/v0.2.14/Concat.AppImage".into();
+        assert_eq!(editor.value().unwrap().kind, SourceKind::Direct);
+    }
 }

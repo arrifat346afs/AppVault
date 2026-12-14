@@ -203,6 +203,63 @@ fn providers_require_evidence_and_disambiguate_architectures() {
     assert!(providers::https("http://example.org/app.AppImage").is_err());
     assert!(providers::https("https://user:pass@example.org/app").is_err());
 }
+
+#[test]
+fn github_source_accepts_repository_and_releases_landing_pages() {
+    for value in [
+        "https://github.com/jub0t/Concat",
+        "https://github.com/jub0t/Concat/",
+        "https://github.com/jub0t/Concat/releases",
+        "https://github.com/jub0t/Concat/releases/latest?utm_source=test#assets",
+        "https://github.com/jub0t/Concat.git",
+    ] {
+        assert_eq!(
+            providers::github::repository_url(value).unwrap().as_str(),
+            "https://github.com/jub0t/Concat"
+        );
+    }
+    for value in [
+        "http://github.com/owner/repo",
+        "https://example.org/owner/repo",
+        "https://github.com/owner/repo/releases/download/v1/App.AppImage",
+        "https://github.com/owner/repo/releases/tag/v1",
+    ] {
+        assert!(providers::github::repository_url(value).is_err());
+    }
+}
+
+#[tokio::test]
+async fn persisted_cooldown_blocks_checks_without_contacting_the_server() {
+    let retry_at = updater::now() + 3600;
+    let mut app = AppRecord {
+        source: Some(UpdateSource {
+            kind: SourceKind::GitLab,
+            url: "https://gitlab.example.org/owner/repo".into(),
+            ..source()
+        }),
+        retry_after: Some(retry_at),
+        ..Default::default()
+    };
+    // Every network connection would fail immediately through this test proxy.
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap())
+        .build()
+        .unwrap();
+    providers::check(&client, &mut app, false).await;
+    assert_eq!(app.update_state, UpdateState::RateLimited);
+    assert_eq!(app.retry_after, Some(retry_at));
+    assert!(
+        app.error
+            .as_deref()
+            .unwrap()
+            .contains("gitlab.example.org rate limit")
+    );
+    assert!(app.checked_at.is_none());
+    assert!(providers::ensure_retry_allowed(&app).is_err());
+    let json = serde_json::to_vec(&app).unwrap();
+    let restored: AppRecord = serde_json::from_slice(&json).unwrap();
+    assert_eq!(restored.retry_after, Some(retry_at));
+}
 #[test]
 fn version_comparison_handles_dates_and_non_semver() {
     use std::cmp::Ordering::*;
@@ -215,6 +272,51 @@ fn version_comparison_handles_dates_and_non_semver() {
     assert_eq!(
         providers::compare_versions("1.0.0-rc1", "1.0.0"),
         Some(Less)
+    );
+}
+
+#[tokio::test]
+async fn manual_download_urls_need_neither_a_filename_nor_a_version() {
+    let client = providers::client().unwrap();
+    let s = UpdateSource {
+        url: "https://example.org/download?platform=linux".into(),
+        version: None,
+        ..source()
+    };
+    let release = providers::resolve(&client, &s, "x86_64", false)
+        .await
+        .unwrap();
+    assert_eq!(release.url, s.url);
+    assert!(release.version.is_empty());
+    let mut app = AppRecord {
+        source: Some(s),
+        metadata: Metadata {
+            architecture: "x86_64".into(),
+            version: Some("1.0".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    providers::check(&client, &mut app, false).await;
+    assert_eq!(app.update_state, UpdateState::UnknownVersion);
+    assert!(app.release.is_some()); // Available to the explicit manual action, never Update All.
+    let wrong = UpdateSource {
+        url: "https://example.org/App-aarch64.AppImage".into(),
+        ..source()
+    };
+    assert!(
+        providers::resolve(&client, &wrong, "x86_64", false)
+            .await
+            .is_err()
+    );
+    let unconfirmed = UpdateSource {
+        verified: false,
+        ..source()
+    };
+    assert!(
+        providers::resolve(&client, &unconfirmed, "x86_64", false)
+            .await
+            .is_err()
     );
 }
 #[test]
@@ -370,4 +472,23 @@ fn filesystem_monitor_is_nonrecursive_and_debounced() {
     );
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     join.join().unwrap();
+}
+
+#[test]
+fn github_api_cooldown_allows_release_page_lookup_without_retrying_api() {
+    let retry_at = updater::now() + 3600;
+    let app = AppRecord {
+        source: Some(UpdateSource {
+            kind: SourceKind::GitHub,
+            url: "https://github.com/owner/repo".into(),
+            ..source()
+        }),
+        retry_after: Some(retry_at),
+        retry_host: Some("api.github.com".into()),
+        ..Default::default()
+    };
+    assert!(providers::retry_ready(&app, updater::now()));
+    assert!(providers::ensure_retry_allowed(&app).is_ok());
+    assert!(providers::rate_limit::ensure_ready("api.github.com").is_err());
+    assert!(providers::rate_limit::ensure_ready("github.com").is_ok());
 }

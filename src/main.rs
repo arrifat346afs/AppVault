@@ -47,20 +47,14 @@ fn main() -> Result<()> {
         None => {}
     }
     let config = appvault::config::Config::load()?;
-    let icon = appvault::metadata::icon_png(include_bytes!("../packaging/appvault.svg"))?;
-    let icon = image::load_from_memory(&icon)?.to_rgba8();
-    let (w, h) = icon.dimensions();
+    let icon = appvault::ui::icon_data()?;
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("AppVault")
             .with_app_id("io.appvault.AppVault")
             .with_inner_size([1180., 780.])
             .with_min_inner_size([860., 580.])
-            .with_icon(eframe::egui::IconData {
-                rgba: icon.into_raw(),
-                width: w,
-                height: h,
-            }),
+            .with_icon(icon),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };

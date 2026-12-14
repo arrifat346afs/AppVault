@@ -1,7 +1,9 @@
 //! Update providers resolve releases; they never install or execute anything.
 pub mod appstream;
 pub mod github;
+mod github_web;
 pub mod gitlab;
+pub mod rate_limit;
 pub mod zsync;
 use crate::model::{AppRecord, Metadata, Release, SourceKind, UpdateSource, UpdateState};
 use anyhow::{Context, Result, bail, ensure};
@@ -37,14 +39,38 @@ pub fn https(value: &str) -> Result<url::Url> {
     );
     Ok(url)
 }
+pub(crate) struct Document {
+    pub url: url::Url,
+    pub body: Vec<u8>,
+}
 pub async fn bytes(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8>> {
-    https(url)?;
+    Ok(document(client, url, limit).await?.body)
+}
+pub(crate) async fn document(
+    client: &reqwest::Client,
+    url: &str,
+    limit: usize,
+) -> Result<Document> {
+    let parsed = https(url)?;
+    let host = parsed.host_str().context("Missing source host")?;
+    rate_limit::ensure_ready(host)?;
     let mut response = client
         .get(url)
         .timeout(Duration::from_secs(30))
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+    let status = response.status();
+    let final_url = response.url().clone();
+    let headers = response.headers().clone();
+    if let Some(error) = rate_limit::response_error(host, status, &headers, b"") {
+        return Err(error.into());
+    }
+    // HTTP error bodies are bounded independently of the normal metadata limit.
+    let limit = if status.is_success() {
+        limit
+    } else {
+        64 * 1024
+    };
     ensure!(
         response.content_length().is_none_or(|n| n <= limit as u64),
         "Remote metadata is too large"
@@ -57,7 +83,86 @@ pub async fn bytes(client: &reqwest::Client, url: &str, limit: usize) -> Result<
         );
         out.extend_from_slice(&chunk);
     }
-    Ok(out)
+    if !status.is_success() {
+        if let Some(error) = rate_limit::response_error(host, status, &headers, &out) {
+            return Err(error.into());
+        }
+        let message = serde_json::from_slice::<serde_json::Value>(&out)
+            .ok()
+            .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_owned))
+            .map(|s| {
+                s.chars()
+                    .filter(|c| !c.is_control())
+                    .take(300)
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        bail!(
+            "Update server returned HTTP {status} for {url}{}",
+            if message.is_empty() {
+                String::new()
+            } else {
+                format!(": {message}")
+            }
+        );
+    }
+    Ok(Document {
+        url: final_url,
+        body: out,
+    })
+}
+pub fn retry_ready(app: &AppRecord, now: u64) -> bool {
+    app.retry_after.is_none_or(|t| t <= now) || api_fallback_available(app)
+}
+fn api_fallback_available(app: &AppRecord) -> bool {
+    app.source
+        .as_ref()
+        .is_some_and(|s| s.kind == SourceKind::GitHub)
+        && app
+            .retry_host
+            .as_deref()
+            .is_none_or(|h| h == "api.github.com")
+}
+pub fn ensure_retry_allowed(app: &AppRecord) -> Result<()> {
+    if let Some(retry_at) = app.retry_after.filter(|t| *t > crate::updater::now()) {
+        let host = app.retry_host.clone().unwrap_or_else(|| {
+            app.source
+                .as_ref()
+                .and_then(|s| {
+                    if s.kind == SourceKind::GitHub {
+                        Some("api.github.com".into())
+                    } else {
+                        https(&s.url)
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_owned))
+                    }
+                })
+                .unwrap_or_else(|| "Update server".into())
+        });
+        rate_limit::defer(&host, retry_at);
+        // The API cooldown still applies. A public release page is an independent
+        // metadata source and is allowed to resolve the same confirmed repository.
+        if api_fallback_available(app) {
+            return Ok(());
+        }
+        return Err(rate_limit::RateLimited { host, retry_at }.into());
+    }
+    Ok(())
+}
+pub fn record_check_error(app: &mut AppRecord, error: &anyhow::Error) {
+    app.retry_after = error
+        .downcast_ref::<rate_limit::RateLimited>()
+        .map(|e| e.retry_at);
+    app.retry_host = error
+        .downcast_ref::<rate_limit::RateLimited>()
+        .map(|e| e.host.clone());
+    app.update_state = if app.retry_after.is_some() {
+        UpdateState::RateLimited
+    } else {
+        UpdateState::Failed
+    };
+    app.release = None;
+    app.error = Some(format!("{error:#}"));
 }
 pub async fn json(client: &reqwest::Client, url: &str) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(
@@ -131,19 +236,21 @@ pub async fn resolve(
                 .await?
         }
         SourceKind::Direct => {
-            let version = s
-                .version
-                .clone()
-                .context("Enter the version offered by this direct URL")?;
+            let version = s.version.clone().unwrap_or_default();
             let name = url::Url::parse(&s.url)?
                 .path_segments()
                 .and_then(|mut p| p.next_back())
                 .unwrap_or("")
                 .to_string();
-            ensure!(
-                compatible(&name, arch),
-                "Direct URL filename must be a compatible .AppImage"
-            );
+            // Official download endpoints can redirect and need not end in .AppImage.
+            // A labelled filename is a useful early check; the downloaded ELF and
+            // filesystem are always validated before replacement by the updater.
+            if name.to_ascii_lowercase().ends_with(".appimage") {
+                ensure!(
+                    compatible(&name, arch),
+                    "Direct URL names an incompatible AppImage"
+                );
+            }
             Release {
                 version,
                 url: s.url.clone(),
@@ -166,10 +273,20 @@ pub async fn check(client: &reqwest::Client, app: &mut AppRecord, prerelease: bo
         app.update_state = UpdateState::NeedsConfirmation;
         return;
     }
+    if let Err(error) = ensure_retry_allowed(app) {
+        record_check_error(app, &error);
+        return;
+    }
     app.error = None;
+    app.retry_after = None;
+    app.retry_host = None;
     app.checked_at = Some(crate::updater::now());
     match resolve(client, source, &app.metadata.architecture, prerelease).await {
         Ok(release) => {
+            if source.kind == SourceKind::GitHub {
+                app.retry_after = rate_limit::retry_at("api.github.com");
+                app.retry_host = app.retry_after.map(|_| "api.github.com".into());
+            }
             app.update_state = match app.metadata.version.as_deref() {
                 None | Some("") => UpdateState::UnknownVersion,
                 Some(v) => match compare_versions(&release.version, v) {
@@ -181,9 +298,7 @@ pub async fn check(client: &reqwest::Client, app: &mut AppRecord, prerelease: bo
             app.release = Some(release);
         }
         Err(e) => {
-            app.update_state = UpdateState::Failed;
-            app.release = None;
-            app.error = Some(format!("{e:#}"));
+            record_check_error(app, &e);
         }
     }
 }

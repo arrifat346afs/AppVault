@@ -87,9 +87,283 @@ fn sandbox_workflows() {
     updater::rollback(&installed, &cfg).unwrap();
     assert_eq!(fs::read(&p).unwrap(), original);
     assert_eq!(updater::backups(&record(&p)).len(), 2);
+    removal_workflows(&root.join("removal-workflows"));
     network_workflows(&apps, &cfg);
     signature_workflow(&apps, &cfg);
     coordinator_workflow(&apps, cfg);
+    dynamic_github_workflow();
+}
+
+fn removal_workflows(root: &std::path::Path) {
+    fs::create_dir(root).unwrap();
+    let entries = appvault::config::data_home().join("applications");
+    let p = root.join("Remove With Spaces.AppImage");
+    fixture(&p, Some("1.0"), 62);
+    let mut app = record(&p);
+    let owned = desktop::integrate(&app).unwrap();
+    let alias = root.join("image-alias");
+    std::os::unix::fs::symlink(&p, &alias).unwrap();
+    let external = entries.join("remove-external.desktop");
+    let text = format!(
+        "[Desktop Entry]\nType=Application\nName=Different Name\nExec=env TEST=1 {} %U\n",
+        desktop::quoted_exec(&alias).unwrap()
+    );
+    fs::write(&external, &text).unwrap();
+    let unrelated_image = root.join("Unrelated.AppImage");
+    fixture(&unrelated_image, Some("1.0"), 62);
+    let unrelated = entries.join("remove-unrelated.desktop");
+    let unrelated_text = format!(
+        "[Desktop Entry]\nType=Application\nName={}\nExec={}\n",
+        app.metadata.name,
+        desktop::quoted_exec(&unrelated_image).unwrap()
+    );
+    fs::write(&unrelated, &unrelated_text).unwrap();
+    app.desktop_entries = vec![owned.clone(), external.clone()];
+    app.managed_desktop_entries = vec![owned.clone()];
+
+    // A selected launcher changed after the dialog opened. Preflight must stop
+    // before deleting either the AppImage or any valid selected launcher.
+    fs::write(&external, &unrelated_text).unwrap();
+    assert!(updater::remove(&app, std::slice::from_ref(&external)).is_err());
+    assert!(p.exists());
+    assert!(owned.exists());
+    assert_eq!(fs::read_to_string(&external).unwrap(), unrelated_text);
+    // A path that was not among this application's entries is never authorized.
+    assert!(updater::remove(&app, std::slice::from_ref(&unrelated)).is_err());
+    assert!(p.exists());
+    fs::write(&external, &text).unwrap();
+    let result = updater::remove(&app, std::slice::from_ref(&external)).unwrap();
+    assert_eq!(result.removed_entries, 2);
+    assert_eq!(result.retained_entries, 0);
+    assert!(!p.exists());
+    assert!(!owned.exists());
+    assert!(!external.exists());
+    assert!(!desktop::is_owned(&owned));
+    assert_eq!(fs::read_to_string(&unrelated).unwrap(), unrelated_text);
+    assert!(unrelated_image.exists());
+
+    // Other managers' entries are retained unless selected, with a visible count.
+    let p = root.join("Keep External.AppImage");
+    fixture(&p, Some("1.0"), 62);
+    let mut app = record(&p);
+    let owned = desktop::integrate(&app).unwrap();
+    let external = entries.join("keep-external.desktop");
+    let text = format!(
+        "[Desktop Entry]\nExec={} %F\n",
+        desktop::quoted_exec(&p).unwrap()
+    );
+    fs::write(&external, &text).unwrap();
+    app.desktop_entries = vec![owned.clone(), external.clone()];
+    let result = updater::remove(&app, &[]).unwrap();
+    assert_eq!(result.removed_entries, 1);
+    assert_eq!(result.retained_entries, 1);
+    assert!(!p.exists());
+    assert!(!owned.exists());
+    assert_eq!(fs::read_to_string(&external).unwrap(), text);
+
+    // Externally modified AppVault entries also require explicit permission.
+    for confirmed in [false, true] {
+        let p = root.join(format!("Modified {confirmed}.AppImage"));
+        fixture(&p, Some("1.0"), 62);
+        let mut app = record(&p);
+        let owned = desktop::integrate(&app).unwrap();
+        let text = format!("{}\n# modified\n", fs::read_to_string(&owned).unwrap());
+        fs::write(&owned, &text).unwrap();
+        assert!(!desktop::is_owned(&owned));
+        app.desktop_entries = vec![owned.clone()];
+        let selection = if confirmed {
+            vec![owned.clone()]
+        } else {
+            vec![]
+        };
+        let result = updater::remove(&app, &selection).unwrap();
+        assert_eq!(result.removed_entries, usize::from(confirmed));
+        assert_eq!(result.retained_entries, usize::from(!confirmed));
+        assert!(!p.exists());
+        assert_eq!(owned.exists(), !confirmed);
+    }
+
+    // An entry removed by another tool since scanning does not block removal.
+    let p = root.join("Missing Entry.AppImage");
+    fixture(&p, Some("1.0"), 62);
+    let mut app = record(&p);
+    app.desktop_entries = vec![entries.join("already-removed.desktop")];
+    let result = updater::remove(&app, &app.desktop_entries).unwrap();
+    assert_eq!(result.removed_entries, 0);
+    assert!(!p.exists());
+
+    // A cleanup failure must preserve the AppImage, not strand its launcher.
+    let p = root.join("Failed Cleanup.AppImage");
+    fixture(&p, Some("1.0"), 62);
+    let mut app = record(&p);
+    let external = entries.join("failed-cleanup.desktop");
+    fs::write(
+        &external,
+        format!(
+            "[Desktop Entry]\nExec={}\n",
+            desktop::quoted_exec(&p).unwrap()
+        ),
+    )
+    .unwrap();
+    app.desktop_entries = vec![external.clone()];
+    let ledger = appvault::config::state_dir().join("integrations.json");
+    let original_ledger = fs::read(&ledger).unwrap();
+    fs::write(&ledger, b"invalid ownership data").unwrap();
+    let result = updater::remove(&app, std::slice::from_ref(&external));
+    fs::write(&ledger, original_ledger).unwrap();
+    assert!(result.unwrap_err().to_string().contains("was kept"));
+    assert!(p.exists());
+    assert!(external.exists());
+}
+
+fn dynamic_github_workflow() {
+    use std::{
+        io::Read,
+        net::TcpListener,
+        sync::{Mutex, atomic::AtomicUsize},
+    };
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key.into())
+        .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let generation = Arc::new(AtomicUsize::new(1));
+    let server_generation = generation.clone();
+    let routes = Arc::new(Mutex::new(Vec::new()));
+    let server_routes = routes.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = stop.clone();
+    let server = std::thread::spawn(move || {
+        while !server_stop.load(Ordering::Relaxed) {
+            let (tcp, _) = match listener.accept() {
+                Ok(value) => value,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            tcp.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut stream = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(config.clone()).unwrap(),
+                tcp,
+            );
+            let mut data = [0u8; 16384];
+            let n = stream.read(&mut data).unwrap();
+            let request = String::from_utf8_lossy(&data[..n]);
+            let path = request
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+            server_routes.lock().unwrap().push(path.to_owned());
+            let version = format!("v{}.0", server_generation.load(Ordering::Relaxed));
+            let (status, headers, body) = if path.starts_with("/repos/owner/App/releases") {
+                (
+                    "403 Forbidden",
+                    format!(
+                        "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {}\r\n",
+                        updater::now() + 3600
+                    ),
+                    "API rate limit exceeded".into(),
+                )
+            } else if path == "/owner/App/releases/latest" {
+                (
+                    "302 Found",
+                    format!("Location: https://github.com/owner/App/releases/tag/{version}\r\n"),
+                    String::new(),
+                )
+            } else if path.starts_with("/owner/App/releases/tag/") {
+                (
+                    "200 OK",
+                    String::new(),
+                    "<html><span class=\"Label\">Latest</span></html>".into(),
+                )
+            } else if path.starts_with("/owner/App/releases/expanded_assets/") {
+                (
+                    "200 OK",
+                    String::new(),
+                    format!(
+                        "<ul><li><a href=\"/owner/App/releases/download/{version}/App-{version}-x86_64.AppImage\">AppImage</a><span>sha256:{}</span></li></ul>",
+                        "ab".repeat(32)
+                    ),
+                )
+            } else {
+                ("404 Not Found", String::new(), "Unknown test route".into())
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            let _ = stream.flush();
+        }
+    });
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .resolve("github.com", address)
+        .resolve("api.github.com", address)
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let mut app = AppRecord {
+        source: Some(UpdateSource {
+            kind: SourceKind::GitHub,
+            url: "https://github.com/owner/App".into(),
+            version: None,
+            ..source()
+        }),
+        metadata: Metadata {
+            version: Some("0.9".into()),
+            architecture: "x86_64".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        providers::check(&client, &mut app, false).await;
+        assert_eq!(app.update_state, UpdateState::Available, "{:?}", app.error);
+        assert_eq!(app.release.as_ref().unwrap().version, "v1.0");
+        assert_eq!(app.retry_host.as_deref(), Some("api.github.com"));
+        generation.store(2, Ordering::Relaxed);
+        providers::check(&client, &mut app, false).await;
+        assert_eq!(app.update_state, UpdateState::Available, "{:?}", app.error);
+        let release = app.release.as_ref().unwrap();
+        assert_eq!(release.version, "v2.0");
+        assert!(release.url.ends_with("App-v2.0-x86_64.AppImage"));
+        assert_eq!(
+            release.checksum.as_deref(),
+            Some("abababababababababababababababababababababababababababababababab")
+        );
+    });
+    assert_eq!(
+        app.source.as_ref().unwrap().url,
+        "https://github.com/owner/App"
+    );
+    let routes = routes.lock().unwrap();
+    assert_eq!(
+        routes.iter().filter(|p| p.starts_with("/repos/")).count(),
+        1
+    );
+    drop(routes);
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
 }
 
 fn signature_workflow(apps: &std::path::Path, cfg: &Config) {
@@ -322,7 +596,17 @@ fn coordinator_workflow(apps: &std::path::Path, mut cfg: Config) {
     use appvault::tasks::{Backend, Command, Event};
     cfg.auto_integrate = false;
     cfg.monitor = false;
-    let backend = Backend::start(cfg.clone(), || {}).unwrap();
+    let manual = apps.join("Manual URL.AppImage");
+    fixture(&manual, None, 62);
+    let original = fs::read(&manual).unwrap();
+    let mut payload = original.clone();
+    payload.extend_from_slice(b"updated fixture trailing data");
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let backend = Backend::with_client(cfg.clone(), || {}, client).unwrap();
     assert!(Backend::start(cfg, || {}).is_err());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut found = false;
@@ -338,9 +622,52 @@ fn coordinator_workflow(apps: &std::path::Path, mut cfg: Config) {
         }
     }
     assert!(found);
+    let id = appvault::storage::id_for_path(&manual);
+    let url = tls_server("200 OK", payload.clone(), None)
+        .replace("/Fixture-x86_64.AppImage", "/download?platform=linux");
+    let source = UpdateSource {
+        url,
+        version: None,
+        ..source()
+    };
+    backend.send(Command::SetSource(id.clone(), Some(source.clone())));
+    backend.send(Command::Download(id.clone(), source.clone()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut installed = None;
+    while std::time::Instant::now() < deadline {
+        match backend
+            .rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+        {
+            Ok(Event::Notice(message, true)) => panic!("Manual download failed: {message}"),
+            Ok(Event::Snapshot(records)) => {
+                if let Some(record) = records.into_iter().find(|a| a.id == id)
+                    && record.size == payload.len() as u64
+                    && record.source.as_ref() == Some(&source)
+                {
+                    installed = Some(record);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let installed = installed.expect("Manual download should finish and refresh the library");
+    assert_eq!(fs::read(&manual).unwrap(), payload);
+    assert_eq!(installed.metadata.version, None);
+    assert_eq!(installed.update_state, UpdateState::UnknownVersion);
+    assert!(installed.error.is_none());
+    assert_eq!(
+        fs::read(updater::backups(&installed).first().unwrap()).unwrap(),
+        original
+    );
     backend.send(Command::Shutdown);
     drop(backend);
     let db = appvault::storage::Database::load(&appvault::config::state_dir().join("library.json"))
         .unwrap();
     assert!(db.apps.len() >= 2);
+    assert_eq!(
+        db.apps.iter().find(|a| a.id == id).unwrap().source.as_ref(),
+        Some(&source)
+    );
 }

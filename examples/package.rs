@@ -26,6 +26,15 @@ fn main() -> Result<()> {
         "Runtime must end at its section header table"
     );
     let root = Path::new(&a[1]);
+    // Publish standard icon-theme sizes as well as the original AppImage icon.
+    // This runs only during packaging, keeping image tools out of runtime requirements.
+    let icon = image::open(root.join("io.appvault.AppVault.png"))?;
+    for size in [16, 24, 32, 48, 64, 96, 128, 192, 256, 512] {
+        let dir = root.join(format!("usr/share/icons/hicolor/{size}x{size}/apps"));
+        fs::create_dir_all(&dir)?;
+        icon.resize_exact(size, size, image::imageops::FilterType::Lanczos3)
+            .save(dir.join("io.appvault.AppVault.png"))?;
+    }
     let mut writer = backhand::FilesystemWriter::default();
     // The pinned modern runtime supports zlib and Zstd, but not XZ.
     writer.set_compressor(backhand::FilesystemCompressor::new(

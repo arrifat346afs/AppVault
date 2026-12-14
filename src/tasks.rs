@@ -22,12 +22,13 @@ pub enum Command {
     Scan(bool),
     Check(Option<String>),
     Update(String),
+    Download(String, UpdateSource),
     UpdateAll,
     Cancel(String),
     Integrate(String),
     Launch(String, bool),
     Rollback(String),
-    Remove(String),
+    Remove(String, Vec<PathBuf>),
     SetSource(String, Option<UpdateSource>),
     SaveConfig(Config),
     ClearCache,
@@ -49,7 +50,7 @@ pub enum Event {
 enum Done {
     Scan(Result<crate::scanner::ScanResult>),
     Check(Box<AppRecord>),
-    Action(String, Result<String>, bool, Option<String>),
+    Action(String, Result<String>, bool, Option<Option<String>>),
 }
 
 #[derive(Clone)]
@@ -71,6 +72,14 @@ pub struct Backend {
 }
 impl Backend {
     pub fn start(config: Config, wake: impl Fn() + Send + Sync + 'static) -> Result<Self> {
+        Self::with_client(config, wake, crate::providers::client()?)
+    }
+    /// Supply a client for environments with a custom certificate store or test server.
+    pub fn with_client(
+        config: Config,
+        wake: impl Fn() + Send + Sync + 'static,
+        client: reqwest::Client,
+    ) -> Result<Self> {
         config.validate()?;
         if config.auto_discover {
             std::fs::create_dir_all(&config.directory)
@@ -98,7 +107,6 @@ impl Backend {
             .max_blocking_threads(4)
             .enable_all()
             .build()?;
-        let client = crate::providers::client()?;
         let join = std::thread::spawn(move || {
             coordinate(config, db, (rx, self_tx), emitter, path, rt, client)
         });
@@ -137,7 +145,7 @@ fn coordinate(
     let mut pending_checks = HashSet::new();
     let mut busy: HashMap<String, Arc<AtomicBool>> = HashMap::new();
     let mut checking = HashSet::new();
-    let mut known_versions: HashMap<String, String> = HashMap::new();
+    let mut known_versions: HashMap<String, Option<String>> = HashMap::new();
     let mut scanning = false;
     let mut pending_scan = config.auto_discover;
     let mut force_scan = false;
@@ -189,11 +197,6 @@ fn coordinate(
                     match result {
                         Ok(mut result) => {
                             for app in &mut result.apps {
-                                if let Some(version) = known_versions.remove(&app.id)
-                                    && app.metadata.version.is_none()
-                                {
-                                    app.metadata.version = Some(version);
-                                }
                                 if let Some(current) = db.apps.iter().find(|a| a.id == app.id) {
                                     app.source = current.source.clone();
                                     if current.modified_ns == app.modified_ns
@@ -203,11 +206,26 @@ fn coordinate(
                                         app.update_state = current.update_state.clone();
                                         app.release = current.release.clone();
                                         app.checked_at = current.checked_at;
+                                        app.retry_after = current.retry_after;
+                                        app.retry_host = current.retry_host.clone();
                                         app.error = current.error.clone();
                                         if app.metadata.version.is_none() {
                                             app.metadata.version = current.metadata.version.clone();
                                         }
                                     }
+                                }
+                                if let Some(version) = known_versions.remove(&app.id) {
+                                    let comparable = version.is_some();
+                                    if app.metadata.version.is_none() {
+                                        app.metadata.version = version;
+                                    }
+                                    app.update_state = if comparable {
+                                        UpdateState::UpToDate
+                                    } else {
+                                        UpdateState::UnknownVersion
+                                    };
+                                    app.error = None;
+                                    app.release = None;
                                 }
                             }
                             db.apps = result.apps;
@@ -228,6 +246,8 @@ fn coordinate(
                         current.release = app.release;
                         current.error = app.error;
                         current.checked_at = app.checked_at;
+                        current.retry_after = app.retry_after;
+                        current.retry_host = app.retry_host;
                         if config.auto_install && current.update_state == UpdateState::Available {
                             pending_auto.insert(current.id.clone());
                         }
@@ -242,14 +262,30 @@ fn coordinate(
                             if let Some(v) = version {
                                 known_versions.insert(id.clone(), v.clone());
                                 if let Some(app) = db.apps.iter_mut().find(|a| a.id == id) {
-                                    app.metadata.version = Some(v);
+                                    let comparable = v.is_some();
+                                    if let Some(v) = v {
+                                        app.metadata.version = Some(v);
+                                    }
                                     app.release = None;
-                                    app.update_state = UpdateState::UpToDate;
+                                    app.error = None;
+                                    app.update_state = if comparable {
+                                        UpdateState::UpToDate
+                                    } else {
+                                        UpdateState::UnknownVersion
+                                    };
                                 }
                             }
                             emit.send(Event::Notice(message, false));
                         }
-                        Err(e) => emit.send(Event::Notice(format!("{e:#}"), true)),
+                        Err(e) => {
+                            if e.downcast_ref::<crate::providers::rate_limit::RateLimited>()
+                                .is_some()
+                                && let Some(app) = db.apps.iter_mut().find(|a| a.id == id)
+                            {
+                                crate::providers::record_check_error(app, &e);
+                            }
+                            emit.send(Event::Notice(format!("{e:#}"), true));
+                        }
                     }
                     pending_scan |= rescan;
                     dirty = true;
@@ -270,11 +306,14 @@ fn coordinate(
         if config.auto_check && !scanning && last_schedule.elapsed() > Duration::from_secs(60) {
             last_schedule = Instant::now();
             let interval = config.check_interval_hours as u64 * 3600;
+            let now = crate::updater::now();
             for app in &db.apps {
                 if app.source.as_ref().is_some_and(|s| s.verified)
-                    && app
-                        .checked_at
-                        .is_none_or(|t| crate::updater::now().saturating_sub(t) >= interval)
+                    && crate::providers::retry_ready(app, now)
+                    && (app.retry_after.is_some_and(|t| t <= now)
+                        || app
+                            .checked_at
+                            .is_none_or(|t| now.saturating_sub(t) >= interval))
                     && !checking.contains(&app.id)
                 {
                     let _ = self_tx.send(Command::Check(Some(app.id.clone())));
@@ -399,6 +438,8 @@ fn coordinate(
                     app.source = source;
                     app.release = None;
                     app.checked_at = None;
+                    app.retry_after = None;
+                    app.retry_host = None;
                     app.error = None;
                     app.update_state = if app.source.is_none() {
                         UpdateState::NotConfigured
@@ -473,10 +514,11 @@ fn coordinate(
             action => {
                 let id = match &action {
                     Command::Update(id)
+                    | Command::Download(id, _)
                     | Command::Integrate(id)
                     | Command::Launch(id, _)
                     | Command::Rollback(id)
-                    | Command::Remove(id) => id.clone(),
+                    | Command::Remove(id, _) => id.clone(),
                     _ => continue,
                 };
                 if scanning {
@@ -497,13 +539,26 @@ fn coordinate(
                 let c = config.clone();
                 let tx = done_tx.clone();
                 let e = emit.clone();
-                if matches!(action, Command::Update(_)) {
-                    let Some(release) = app.release.clone() else {
+                if matches!(action, Command::Update(_) | Command::Download(..)) {
+                    let manual = matches!(action, Command::Download(..));
+                    if let Command::Download(_, expected) = &action
+                        && (app.source.as_ref() != Some(expected) || !expected.verified)
+                    {
+                        busy.remove(&id);
+                        emit.send(Event::Notice(
+                            "The source changed or is unconfirmed. Review it before downloading."
+                                .into(),
+                            true,
+                        ));
+                        continue;
+                    }
+                    let cached_release = app.release.clone();
+                    if !manual && cached_release.is_none() {
                         busy.remove(&id);
                         emit.send(Event::Notice("Check for updates first".into(), true));
                         continue;
-                    };
-                    if app.update_state != UpdateState::Available {
+                    }
+                    if !manual && app.update_state != UpdateState::Available {
                         busy.remove(&id);
                         continue;
                     }
@@ -518,12 +573,24 @@ fn coordinate(
                     ));
                     rt.spawn(async move {
                         let permit=tokio::select! {_=async {while !cancel.load(Ordering::Relaxed) {tokio::time::sleep(Duration::from_millis(100)).await;}}=>None,p=limit.acquire()=>p.ok()};
-                        let result=if permit.is_none() {Err(anyhow::anyhow!("Download cancelled"))} else {
+                        let mut version = None;
+                        let result = async {
+                            anyhow::ensure!(permit.is_some(), "Download cancelled");
+                            let release = if manual {
+                                crate::providers::ensure_retry_allowed(&app)?;
+                                let source = app.source.as_ref().context("Configure an update source first")?;
+                                tokio::select! {
+                                    r=crate::providers::resolve(&http,source,&app.metadata.architecture,c.prerelease) => r?,
+                                    _=async {while !cancel.load(Ordering::Relaxed) {tokio::time::sleep(Duration::from_millis(100)).await;}} => anyhow::bail!("Download cancelled"),
+                                }
+                            } else {cached_release.context("Check for updates first")?};
                             let progress_id=id.clone();
-                            crate::updater::update(&http,&app,&release,&c,cancel,move |p|e.send(Event::Progress(progress_id.clone(),p))).await.map(|p|format!("{} updated. Backup: {}",app.metadata.name,p.display()))
-                        };
-                        let version=result.as_ref().ok().map(|_|release.version);
-                        let _=tx.send(Done::Action(id,result,true,version));
+                            let backup=crate::updater::update(&http,&app,&release,&c,cancel,move |p|e.send(Event::Progress(progress_id.clone(),p))).await?;
+                            version=(!release.version.trim().is_empty()).then_some(release.version);
+                            Ok(format!("{} updated. Backup: {}",app.metadata.name,backup.display()))
+                        }.await;
+                        let installed_version=result.is_ok().then_some(version);
+                        let _=tx.send(Done::Action(id,result,true,installed_version));
                     });
                 } else {
                     rt.spawn_blocking(move || {
@@ -537,8 +604,20 @@ fn coordinate(
                             }
                             Command::Rollback(_) => crate::updater::rollback(&app, &c)
                                 .map(|_| format!("Restored previous {}", app.metadata.name)),
-                            Command::Remove(_) => crate::updater::remove(&app)
-                                .map(|_| format!("Removed {}", app.metadata.name)),
+                            Command::Remove(_, entries) => crate::updater::remove(&app, &entries)
+                                .map(|report| {
+                                    let mut message = format!(
+                                        "Removed {} and {} desktop entries",
+                                        app.metadata.name, report.removed_entries
+                                    );
+                                    if report.retained_entries > 0 {
+                                        message.push_str(&format!(
+                                            ". Kept {} unselected desktop entries",
+                                            report.retained_entries
+                                        ));
+                                    }
+                                    message
+                                }),
                             _ => unreachable!(),
                         };
                         let _ = tx.send(Done::Action(id, result, rescan, None));

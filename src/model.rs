@@ -11,6 +11,7 @@ pub enum UpdateState {
     NeedsConfirmation,
     UnknownVersion,
     Failed,
+    RateLimited,
 }
 impl UpdateState {
     pub fn label(&self) -> &'static str {
@@ -20,8 +21,9 @@ impl UpdateState {
             Self::Checking => "Checking for updates",
             Self::NotConfigured => "Update source not configured",
             Self::NeedsConfirmation => "Update source requires confirmation",
-            Self::UnknownVersion => "Unable to determine installed version",
+            Self::UnknownVersion => "Version comparison unavailable",
             Self::Failed => "Update check failed",
+            Self::RateLimited => "Update checks paused (rate limited)",
         }
     }
 }
@@ -100,6 +102,10 @@ pub struct AppRecord {
     pub update_state: UpdateState,
     pub release: Option<Release>,
     pub checked_at: Option<u64>,
+    #[serde(default)]
+    pub retry_after: Option<u64>,
+    #[serde(default)]
+    pub retry_host: Option<String>,
     pub error: Option<String>,
 }
 impl AppRecord {

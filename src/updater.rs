@@ -405,19 +405,71 @@ pub fn rollback(app: &AppRecord, config: &Config) -> Result<PathBuf> {
     std::io::copy(&mut fs::File::open(previous)?, stage.as_file_mut())?;
     install_validated(app, stage, config.backup_retention)
 }
-pub fn remove(app: &AppRecord) -> Result<()> {
+#[derive(Debug, Default)]
+pub struct RemovalReport {
+    pub removed_entries: usize,
+    pub retained_entries: usize,
+}
+
+pub fn remove(app: &AppRecord, confirmed_entries: &[PathBuf]) -> Result<RemovalReport> {
     let _lock = AppLock::acquire(&app.id)?;
     assert_current(app)?;
     ensure!(
         !is_running(&app.path),
         "Close the application before removing it"
     );
-    // Only explicitly confirmed by the UI. Other managers' desktop entries remain.
-    fs::remove_file(&app.path)?;
-    for entry in &app.desktop_entries {
-        if crate::desktop::is_owned(entry) {
-            crate::desktop::remove_owned(entry)?;
+    let mut entries = app.desktop_entries.clone();
+    entries.extend(app.managed_desktop_entries.iter().cloned());
+    entries.sort();
+    entries.dedup();
+    ensure!(
+        confirmed_entries.iter().all(|p| entries.contains(p)),
+        "Desktop entry selection changed; reopen the removal confirmation"
+    );
+    let mut report = RemovalReport::default();
+    let mut selected = Vec::new();
+    // Preflight all selected entries before deleting anything. Resolve Exec/TryExec
+    // now, since canonicalization cannot identify the image after it is deleted.
+    for entry in &entries {
+        match fs::symlink_metadata(entry) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("Cannot inspect {}", entry.display())),
+        }
+        let owned = crate::desktop::is_owned(entry);
+        if owned || confirmed_entries.contains(entry) {
+            let mut text = String::new();
+            fs::File::open(entry)?
+                .take(256 * 1024)
+                .read_to_string(&mut text)?;
+            ensure!(
+                crate::desktop::references(&text, &app.path),
+                "Desktop entry {} no longer points to this AppImage. Nothing was removed; reopen the removal confirmation.",
+                entry.display()
+            );
+            selected.push((entry, owned));
+        } else {
+            report.retained_entries += 1;
         }
     }
-    Ok(())
+    // If cleanup fails (for example, a system entry needs privileges), retain
+    // the AppImage and report the error rather than leave a broken launcher.
+    for (entry, owned) in selected {
+        let result = if owned {
+            crate::desktop::remove_owned(entry)
+        } else {
+            crate::desktop::remove_confirmed(entry, &app.path)
+        };
+        result.with_context(|| {
+            format!(
+                "Desktop entry cleanup failed; {} was kept",
+                app.path.display()
+            )
+        })?;
+        report.removed_entries += 1;
+    }
+    assert_current(app)?;
+    fs::remove_file(&app.path)
+        .context("Desktop entries were cleaned up, but the AppImage could not be removed")?;
+    Ok(report)
 }

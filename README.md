@@ -43,22 +43,43 @@ At runtime the host provides its glibc, graphics drivers, EGL/OpenGL, XKB, and t
 
 The delivered x86_64 packages are built against Ubuntu 22.04's glibc 2.35 baseline. Building locally against a newer glibc can raise the minimum supported distribution. The CI workflow builds on Ubuntu 22.04; native Wayland and X11 are both enabled. Other architectures can be built from source, but require a matching, reviewed runtime lock to package an AppImage.
 
+The supplied `Sync Package A Icon.png` is embedded in the executable for the window and in-app branding. Packaging also includes the original PNG as `.DirIcon`, a named root icon, and a pixmap, plus standard hicolor sizes from 16 to 512 pixels. The launcher is `io.appvault.AppVault.desktop`, matching the window's Wayland app ID. See the [Wayland app ID convention](https://wayland.app/protocols/xdg-shell) and [icon theme specification](https://specifications.freedesktop.org/icon-theme/latest/).
+
+For a standalone binary installed as `appvault` on your desktop session's `PATH`, install its launcher and icon without root:
+
+```sh
+appvault_data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
+install -Dm644 packaging/io.appvault.AppVault.desktop "$appvault_data_dir/applications/io.appvault.AppVault.desktop"
+install -Dm644 "Sync Package A Icon.png" "$appvault_data_dir/icons/io.appvault.AppVault.png"
+```
+
 ## Update mechanisms
 
 | Provider | Discovery and behavior |
 | --- | --- |
 | AppImage embedded information | Reads `.upd_info` without running the runtime. Recognizes `gh-releases-zsync` and `zsync` transports. Unsupported transports stay visible in details for manual configuration. |
-| GitHub Releases | Uses an explicit repository from embedded update information, an AppStream VCS URL, or user configuration. Supports pinned tags, stable/prerelease preferences, wildcard asset patterns, GitHub asset SHA-256 digests, common SHA256SUMS manifests, and matching detached `.asc`/`.sig` files. |
+| GitHub Releases | Uses an explicit repository from embedded update information, an AppStream VCS URL, or user configuration. Save a repository or Releases URL once; each check resolves the current eligible release and compatible asset. Supports pinned tags, stable/prerelease preferences, wildcard asset patterns, SHA-256 digests, checksum manifests and detached `.asc`/`.sig` files. When the REST API is rate limited, a bounded public release-page lookup resolves the same repository without retrying that API during its cooldown. |
 | GitLab Releases | Supports gitlab.com and manually configured self-hosted project URLs through the GitLab releases API and release asset links. Prerelease filtering uses common tag markers because the API does not expose GitHub's prerelease flag. |
 | Zsync | Reads bounded control headers, resolves the target URL, checks declared length and SHA-1, and downloads the complete replacement. **Differential block reuse is not implemented.** A filename version can be overridden manually. SHA-1 checks integrity; it does not establish publisher identity. |
 | AppStream | A manually configured HTTPS XML feed with release artifacts, locations, platform information and checksums. Multiple component feeds require an application asset pattern. Embedded historical release lists are never mistaken for an installed version or a live update endpoint. |
-| Direct HTTPS / manual | User supplies the official asset URL, offered version, and optional SHA-256. Useful for fixed or versioned official downloads; the offered version must be updated manually when the URL does not provide version metadata. |
+| Direct HTTPS / manual | User supplies the official asset URL, an optional offered version, and optional SHA-256. HTTPS redirect endpoints without a filename are supported. Without comparable versions, download and replacement are explicit manual actions; automatic installation remains disabled for that application. |
 
 Repository names are never guessed from display names. Automatically discovered sources start **unconfirmed**. Open application details → Configure update source, verify the repository/download endpoint yourself, then select the verification checkbox and save. Unconfirmed sources are neither contacted nor downloaded. Confirmed choices persist across restarts and file renames detected by inode.
 
-Asset selection filters for AppImage format and architecture names, refuses ambiguous matches, and validates the downloaded ELF architecture before installation. Stable is the default channel. Version comparison accepts dated and partial versions as well as semantic-style versions. Uncomparable or missing versions get an explicit unknown state; they are not treated as newer. No updates are installed in that state. GitHub checks use the public unauthenticated API and may report rate limits. A failed check is visible in the details panel and Activity history.
+Asset selection filters for AppImage format and architecture names, refuses ambiguous matches, and validates the downloaded ELF architecture before installation. Stable is the default channel. Version comparison accepts dated and partial versions as well as semantic-style versions. Uncomparable or missing versions get an explicit unknown state; they are not treated as newer or included in Update All. A confirmed source can still be downloaded manually after reviewing the replacement confirmation. GitHub checks use the public unauthenticated API and may be rate limited. The cards distinguish rate limits from other errors and show the full error on hover. Rate-limit responses pause requests to that metadata host until `Retry-After` / `X-RateLimit-Reset` permits another attempt; missing headers use an increasing cooldown starting at one minute. API cooldowns do not block the independent public release-page lookup. If the public website is also rate limited, its cooldown is honored too. The application stores the limited host and next permitted retry time so restarting does not immediately repeat a blocked request. Automatic checks use the configured interval and can return to the API after its cooldown. A repository URL, its `/releases` page, and `/releases/latest` are all accepted. The details panel and Activity retain the full diagnostic.
 
 When a SHA-256/SHA-1 is supplied, a mismatch aborts replacement. If no checksum is available but a detached signature is published, GnuPG must validate it against a fully trusted key in your keyring or the full signing fingerprint configured for that source. Keys are never imported or fetched automatically. Configuring a fingerprint requires a detached signature even if a checksum also exists. Embedded AppImage `.sha256_sig` signatures and arbitrary signing formats are not currently verified; unsupported native update transports such as Pling are not automatically resolved.
+
+## Add or edit an unknown source
+
+For a one-time setup that keeps following new releases, enter a GitHub repository or Releases link such as `https://github.com/owner/repository`. AppVault recognizes it automatically and stores the repository, not a particular version's file URL. The same source is reused for future checks and downloads, including the public release-page fallback when the API is unavailable due to rate limiting. Leave the advanced release-tag field empty to follow new versions. Automatic installation is still an explicit Settings preference; no source needs to be re-entered for each update.
+
+1. Open **Unknown sources** and select **Add source** or **Edit source** on the application card or list row. The same editor is available in application details and the context menu.
+2. For a download link, select **Direct HTTPS download** (the default for applications with no source), then paste the actual AppImage download URL. Redirects and endpoints such as `https://example.org/download?platform=linux` work. A product homepage is not a download link; HTML is rejected during validation.
+3. Optionally enter the offered version and SHA-256. You can instead choose GitHub, GitLab, zsync, or an AppStream feed and edit their provider fields. Existing provider settings are retained when reopening the editor.
+4. Confirm that you verified the official source. **Save source** remembers it and checks for updates. **Save and download…** also opens a confirmation showing the source and destination; **Download and replace** then downloads, validates, backs up, and replaces the existing file.
+
+When installed or offered versions are unknown, **Download…** remains available as a manual action. This does not mark an update as newer or enable automatic installation. Nothing is launched automatically after the download. Use **Configure update source** in details to change or remove a saved source later.
 
 ## File and desktop-entry safety
 
@@ -66,7 +87,7 @@ Existing desktop entries are indexed from `$XDG_DATA_HOME/applications`, `$XDG_D
 
 New entries are built from a whitelist of sanitized metadata, with an absolute, correctly quoted executable path and a unique `appvault-<id>.desktop` identifier. Embedded commands, actions, environment settings, and shell fragments are never copied into launchers. Icons are rasterized into bounded PNGs without resolving external SVG resources. Application entries and icons go into the user's XDG data directory without root access.
 
-AppVault records a content hash for entries it creates. It will remove an entry only if both ownership and current contents match that record. External entries and externally modified generated entries remain untouched. Removed or renamed images are reconciled on the next scan; only unchanged entries owned by AppVault are eligible for automatic cleanup. Removal from the details panel requires confirmation before deleting the actual AppImage. Backups remain, and other managers' desktop entries remain.
+AppVault records a content hash for entries it creates. Automatic cleanup removes only unchanged entries matching that ownership record. Removed or renamed images are reconciled on the next scan; external and externally modified entries are retained during scanning. Removing an application requires confirmation and also removes its unchanged AppVault desktop entries. The dialog lists entries created by other tools or changed externally, with individual checkboxes to explicitly allow their removal. Selected entries are checked against the AppImage's actual `Exec`/`TryExec` target before deletion; names are never used for matching. If desktop cleanup fails, the AppImage is kept and the error is shown. Backups remain. No elevated privileges are requested for system entries; leave an unwritable entry unchecked to retain it.
 
 An update:
 
@@ -112,6 +133,8 @@ State uses small, atomically replaced JSON documents rather than a database runt
 | `launcher` | Direct process spawning and desktop folder/URL opening without shell evaluation |
 | `tasks` | Single state coordinator, worker runtime, bounded checks/downloads, progress and notifications |
 | `ui` | egui views, lazy textures, virtualized grid/list rows, dialogs, themes and animations |
+
+The GitHub release-page fallback uses the maintained `scraper` / html5ever parser with bounded page sizes; it executes no JavaScript and accepts only same-repository, same-release GitHub asset links. Publisher checksums/signatures and the usual AppImage validation remain in effect. A changed website layout produces a clear error instead of guessing an asset.
 
 The management modules do not depend on the graphical interface. Network operations use a two-thread Tokio runtime; filesystem work uses bounded blocking workers. Checks are limited to four concurrent providers and downloads to the selected limit. GUI work communicates through messages, and icon decoding runs off the UI thread. Only visible cards request textures.
 

@@ -5,10 +5,15 @@ test "$(uname -m)" = x86_64 || { echo 'This runtime lock is for x86_64. Pin the 
 version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
 cargo build --release --locked --bin appvault --example package
 target_dir=${CARGO_TARGET_DIR:-target}
-mkdir -p dist packaging/AppDir/usr/bin packaging/AppDir/usr/lib packaging/AppDir/usr/share/metainfo
+mkdir -p dist packaging/AppDir/usr/bin packaging/AppDir/usr/lib packaging/AppDir/usr/share/metainfo packaging/AppDir/usr/share/applications packaging/AppDir/usr/share/pixmaps
 cp "$target_dir/release/appvault" packaging/AppDir/usr/bin/
-cp packaging/appvault.desktop packaging/appvault.svg packaging/AppDir/
-cp packaging/appvault.svg packaging/AppDir/.DirIcon
+# Clear the previous branding in a reused staging directory.
+rm -f packaging/AppDir/appvault.desktop packaging/AppDir/appvault.svg
+cp packaging/io.appvault.AppVault.desktop packaging/AppDir/
+cp packaging/io.appvault.AppVault.desktop packaging/AppDir/usr/share/applications/
+cp "Sync Package A Icon.png" packaging/AppDir/io.appvault.AppVault.png
+cp "Sync Package A Icon.png" packaging/AppDir/.DirIcon
+cp "Sync Package A Icon.png" packaging/AppDir/usr/share/pixmaps/io.appvault.AppVault.png
 cp packaging/io.appvault.AppVault.metainfo.xml packaging/AppDir/usr/share/metainfo/
 # libgcc is the only non-glibc link dependency. GL, EGL, XKB and compositor
 # libraries must come from the host, so they match its graphics stack.

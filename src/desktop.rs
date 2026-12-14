@@ -364,8 +364,26 @@ pub fn remove_owned(path: &Path) -> Result<()> {
         is_owned(path),
         "Entry was not created by AppVault or was changed externally; it was retained"
     );
-    fs::remove_file(path)?;
+    delete_entry(path)
+}
+/// Called only for an entry explicitly selected in the removal confirmation.
+/// Recheck its target while the AppImage still exists; never match by display name.
+pub fn remove_confirmed(path: &Path, image: &Path) -> Result<()> {
+    let mut text = String::new();
+    fs::File::open(path)?
+        .take(256 * 1024)
+        .read_to_string(&mut text)?;
+    ensure!(
+        references(&text, image),
+        "Desktop entry {} no longer points to this AppImage; it was retained",
+        path.display()
+    );
+    delete_entry(path)
+}
+fn delete_entry(path: &Path) -> Result<()> {
     let mut owners = ownership()?;
+    fs::remove_file(path)
+        .with_context(|| format!("Cannot remove desktop entry {}", path.display()))?;
     owners.remove(path);
     crate::storage::atomic_json(&ownership_path(), &owners)?;
     if let Some(dir) = path.parent() {
