@@ -8,6 +8,17 @@ impl UpdateProvider for GitLab {
         arch: &'a str,
         prerelease: bool,
     ) -> ProviderFuture<'a> {
+        self.resolve_for(client, s, arch, prerelease, None)
+    }
+
+    fn resolve_for<'a>(
+        &'a self,
+        client: &'a reqwest::Client,
+        s: &'a UpdateSource,
+        arch: &'a str,
+        prerelease: bool,
+        app: Option<&'a AppRecord>,
+    ) -> ProviderFuture<'a> {
         Box::pin(async move {
             let repo = https(&s.url)?;
             let project = repo.path().trim_matches('/').trim_end_matches(".git");
@@ -53,7 +64,7 @@ impl UpdateProvider for GitLab {
                     ..Default::default()
                 });
             }
-            choose(assets, s, arch)
+            choose_for(assets, s, arch, app)
         })
     }
 }

@@ -8,9 +8,20 @@ impl UpdateProvider for AppStream {
         arch: &'a str,
         prerelease: bool,
     ) -> ProviderFuture<'a> {
+        self.resolve_for(client, s, arch, prerelease, None)
+    }
+
+    fn resolve_for<'a>(
+        &'a self,
+        client: &'a reqwest::Client,
+        s: &'a UpdateSource,
+        arch: &'a str,
+        prerelease: bool,
+        app: Option<&'a AppRecord>,
+    ) -> ProviderFuture<'a> {
         Box::pin(async move {
             let data = bytes(client, &s.url, 2 * 1024 * 1024).await?;
-            parse_releases(&data, s, arch, prerelease)
+            parse_for(&data, s, arch, prerelease, app)
         })
     }
 }
@@ -19,6 +30,15 @@ pub fn parse_releases(
     s: &UpdateSource,
     arch: &str,
     prerelease: bool,
+) -> Result<Release> {
+    parse_for(data, s, arch, prerelease, None)
+}
+fn parse_for(
+    data: &[u8],
+    s: &UpdateSource,
+    arch: &str,
+    prerelease: bool,
+    app: Option<&AppRecord>,
 ) -> Result<Release> {
     use quick_xml::{Reader, events::Event};
     let mut reader = Reader::from_reader(data);
@@ -136,5 +156,5 @@ pub fn parse_releases(
         .version
         .clone();
     releases.retain(|r| r.version == version);
-    choose(releases, s, arch)
+    choose_for(releases, s, arch, app)
 }

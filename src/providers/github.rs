@@ -40,16 +40,32 @@ impl UpdateProvider for GitHub {
         arch: &'a str,
         prerelease: bool,
     ) -> ProviderFuture<'a> {
+        self.resolve_for(client, s, arch, prerelease, None)
+    }
+
+    fn resolve_for<'a>(
+        &'a self,
+        client: &'a reqwest::Client,
+        s: &'a UpdateSource,
+        arch: &'a str,
+        prerelease: bool,
+        app: Option<&'a AppRecord>,
+    ) -> ProviderFuture<'a> {
         Box::pin(async move {
-            match resolve_api(client, s, arch, prerelease).await {
+            match resolve_api(client, s, arch, prerelease, app).await {
                 Ok(release) => Ok(release),
                 Err(api_error)
                     if api_error
                         .downcast_ref::<rate_limit::RateLimited>()
                         .is_some_and(|e| e.host == "api.github.com") =>
                 {
-                    match super::github_web::resolve(client, s, arch, prerelease).await {
+                    match super::github_web::resolve(client, s, arch, prerelease, app).await {
                         Ok(release) => Ok(release),
+                        Err(web_error)
+                            if web_error.downcast_ref::<AssetSelectionError>().is_some() =>
+                        {
+                            Err(web_error)
+                        }
                         Err(web_error)
                             if web_error
                                 .downcast_ref::<rate_limit::RateLimited>()
@@ -75,6 +91,7 @@ async fn resolve_api(
     s: &UpdateSource,
     arch: &str,
     prerelease: bool,
+    app: Option<&AppRecord>,
 ) -> Result<Release> {
     let url = repository_url(&s.url)?;
     let segments: Vec<_> = url
@@ -129,9 +146,16 @@ async fn resolve_api(
             checksum_kind: digest.map(|_| "sha256".into()),
             size: a["size"].as_u64(),
             signature_url: None,
+            parts: Vec::new(),
         });
     }
-    finish_release(client, choose(assets.clone(), s, arch)?, &assets, arch).await
+    finish_release(
+        client,
+        choose_for(assets.clone(), s, arch, app)?,
+        &assets,
+        arch,
+    )
+    .await
 }
 
 pub(super) async fn finish_release(
@@ -176,6 +200,10 @@ pub(super) async fn finish_release(
                 || a.asset_name == format!("{}.sig", chosen.asset_name)
         })
         .map(|a| a.url.clone());
+    ensure!(
+        chosen.parts.is_empty() || chosen.checksum.is_some() || chosen.signature_url.is_some(),
+        "This AppImage is split into multiple files, but no checksum or signature for the complete image was published. The original application was retained."
+    );
     Ok(chosen)
 }
 

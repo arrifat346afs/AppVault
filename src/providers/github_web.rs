@@ -61,6 +61,7 @@ pub(super) async fn resolve(
     s: &UpdateSource,
     arch: &str,
     prerelease: bool,
+    app: Option<&AppRecord>,
 ) -> Result<Release> {
     let repo = github::repository_url(&s.url)?;
     let page_url = if let Some(tag) = &s.release_tag {
@@ -98,7 +99,7 @@ pub(super) async fn resolve(
         "Asset listing redirected away from GitHub"
     );
     let assets = parse_assets(&repo, &tag, &page.body)?;
-    let chosen = choose(assets.clone(), s, arch)?;
+    let chosen = choose_for(assets.clone(), s, arch, app)?;
     github::finish_release(client, chosen, &assets, arch).await
 }
 

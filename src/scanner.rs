@@ -77,6 +77,14 @@ pub fn scan(config: &Config, old: &[AppRecord], icons: &Path, force: bool) -> Re
                 }
             }
             app.release = None;
+            app.asset_choices.clear();
+            if cached.is_none()
+                || app.size != stat.len()
+                || app.modified_ns != modified_ns
+                || app.inode != stat.ino()
+            {
+                app.asset_hint = None;
+            }
             app.checked_at = None;
             if app.source.as_ref().is_some_and(|s| s.verified) {
                 app.update_state = crate::model::UpdateState::Failed;

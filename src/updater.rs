@@ -1,6 +1,6 @@
 use crate::{
     config::Config,
-    model::{AppRecord, Release},
+    model::{AppRecord, Release, ReleasePart},
 };
 use anyhow::{Context, Result, ensure};
 use sha2::Digest;
@@ -220,46 +220,123 @@ pub async fn update(
     let mut staging = tempfile::Builder::new()
         .prefix(".appvault-download-")
         .tempfile_in(app.path.parent().context("No application directory")?)?;
-    let response = tokio::select! {
-        r=client.get(&release.url).send() => r?,
-        _=wait_cancel(cancel.clone()) => anyhow::bail!("Download cancelled"),
+    let multipart = !release.parts.is_empty();
+    ensure!(
+        !multipart || release.checksum.is_some() || release.signature_url.is_some(),
+        "Split AppImages require a checksum or signature for the complete image"
+    );
+    let parts = if multipart {
+        ensure!(
+            (2..=128).contains(&release.parts.len()),
+            "Invalid split AppImage part count"
+        );
+        for (index, part) in release.parts.iter().enumerate() {
+            // Also validate cached manifests before making any requests.
+            ensure!(
+                crate::providers::split_asset_name(&part.asset_name)
+                    == Some((release.asset_name.as_str(), index)),
+                "Split AppImage parts are missing, duplicated or out of order"
+            );
+        }
+        release.parts.clone()
+    } else {
+        vec![ReleasePart {
+            url: release.url.clone(),
+            size: release.size,
+            ..Default::default()
+        }]
+    };
+    for part in &parts {
+        crate::providers::https(&part.url)?;
     }
-    .error_for_status()?;
-    let total = response.content_length().or(release.size);
+    let mut total = release
+        .size
+        .or_else(|| parts.iter().try_fold(0u64, |n, p| n.checked_add(p.size?)));
     const MAX: u64 = 16 * 1024 * 1024 * 1024;
     ensure!(
         total.is_none_or(|n| n <= MAX),
         "Download exceeds 16 GiB safety limit"
     );
-    let mut stream = response.bytes_stream();
     use futures_util::StreamExt;
     let mut sha256 = sha2::Sha256::new();
     let mut sha1 = sha1::Sha1::new();
     let mut downloaded = 0;
     let start = Instant::now();
     let mut last = Instant::now();
-    loop {
-        let next = tokio::select! {
-            r=tokio::time::timeout(std::time::Duration::from_secs(45),stream.next()) => r.context("Download stalled")?,
+    for (index, part) in parts.iter().enumerate() {
+        ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");
+        let response = tokio::select! {
+            r=client.get(&part.url).send() => r?,
             _=wait_cancel(cancel.clone()) => anyhow::bail!("Download cancelled"),
+        }
+        .error_for_status()?;
+        let expected_length = response.content_length().or(part.size);
+        ensure!(
+            expected_length.is_none_or(|n| n <= MAX),
+            "Download exceeds 16 GiB safety limit"
+        );
+        if let (Some(header), Some(expected)) = (response.content_length(), part.size) {
+            ensure!(
+                header == expected,
+                "Download size differs from published release asset"
+            );
+        }
+        if !multipart {
+            total = expected_length;
+        }
+        let phase = if multipart {
+            format!("Downloading part {}/{}", index + 1, parts.len())
+        } else {
+            "Downloading".into()
         };
-        let Some(chunk) = next else {
-            break;
-        };
-        let chunk = chunk?;
-        downloaded += chunk.len() as u64;
-        ensure!(downloaded <= MAX, "Download exceeds 16 GiB safety limit");
-        staging.write_all(&chunk)?;
-        sha256.update(&chunk);
-        sha1.update(&chunk);
-        if last.elapsed().as_millis() > 80 {
-            progress(Progress {
-                downloaded,
-                total,
-                bytes_per_second: downloaded as f64 / start.elapsed().as_secs_f64().max(0.01),
-                phase: "Downloading".into(),
-            });
-            last = Instant::now();
+        progress(Progress {
+            downloaded,
+            total,
+            phase: phase.clone(),
+            bytes_per_second: downloaded as f64 / start.elapsed().as_secs_f64().max(0.01),
+        });
+        let mut stream = response.bytes_stream();
+        let mut part_downloaded = 0u64;
+        let mut part_hash = part.checksum.as_ref().map(|_| sha2::Sha256::new());
+        loop {
+            let next = tokio::select! {
+                r=tokio::time::timeout(std::time::Duration::from_secs(45),stream.next()) => r.context("Download stalled")?,
+                _=wait_cancel(cancel.clone()) => anyhow::bail!("Download cancelled"),
+            };
+            let Some(chunk) = next else {
+                break;
+            };
+            let chunk = chunk?;
+            downloaded += chunk.len() as u64;
+            part_downloaded += chunk.len() as u64;
+            ensure!(downloaded <= MAX, "Download exceeds 16 GiB safety limit");
+            staging.write_all(&chunk)?;
+            sha256.update(&chunk);
+            sha1.update(&chunk);
+            if let Some(hash) = &mut part_hash {
+                hash.update(&chunk);
+            }
+            if last.elapsed().as_millis() > 80 {
+                progress(Progress {
+                    downloaded,
+                    total,
+                    bytes_per_second: downloaded as f64 / start.elapsed().as_secs_f64().max(0.01),
+                    phase: phase.clone(),
+                });
+                last = Instant::now();
+            }
+        }
+        ensure!(
+            expected_length.is_none_or(|n| n == part_downloaded),
+            "Download length mismatch for part {}",
+            index + 1
+        );
+        if let (Some(expected), Some(hash)) = (&part.checksum, part_hash) {
+            ensure!(
+                hex::encode(hash.finalize()).eq_ignore_ascii_case(expected.trim()),
+                "Checksum mismatch for download part {}; original application was retained",
+                index + 1
+            );
         }
     }
     ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");

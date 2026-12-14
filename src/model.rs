@@ -12,6 +12,7 @@ pub enum UpdateState {
     UnknownVersion,
     Failed,
     RateLimited,
+    NeedsAssetSelection,
 }
 impl UpdateState {
     pub fn label(&self) -> &'static str {
@@ -24,6 +25,7 @@ impl UpdateState {
             Self::UnknownVersion => "Version comparison unavailable",
             Self::Failed => "Update check failed",
             Self::RateLimited => "Update checks paused (rate limited)",
+            Self::NeedsAssetSelection => "Choose a release file",
         }
     }
 }
@@ -53,6 +55,28 @@ pub struct UpdateSource {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ReleasePart {
+    pub url: String,
+    pub asset_name: String,
+    pub size: Option<u64>,
+    /// SHA-256 of this part, when published separately by the release host.
+    pub checksum: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AssetChoice {
+    pub name: String,
+    pub pattern: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AssetHint {
+    pub source_kind: SourceKind,
+    pub source_url: String,
+    pub family: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Release {
     pub version: String,
     pub url: String,
@@ -63,6 +87,8 @@ pub struct Release {
     pub asset_name: String,
     #[serde(default)]
     pub signature_url: Option<String>,
+    #[serde(default)]
+    pub parts: Vec<ReleasePart>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -107,6 +133,10 @@ pub struct AppRecord {
     #[serde(default)]
     pub retry_host: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub asset_choices: Vec<AssetChoice>,
+    #[serde(default)]
+    pub asset_hint: Option<AssetHint>,
 }
 impl AppRecord {
     pub fn integrated(&self) -> bool {

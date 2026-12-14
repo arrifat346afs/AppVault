@@ -1,7 +1,7 @@
 //! One coordinator owns state. Slow work runs on bounded background workers.
 use crate::{
     config::Config,
-    model::{AppRecord, UpdateSource, UpdateState},
+    model::{AppRecord, Release, UpdateSource, UpdateState},
     storage::Database,
     updater::Progress,
 };
@@ -50,7 +50,7 @@ pub enum Event {
 enum Done {
     Scan(Result<crate::scanner::ScanResult>),
     Check(Box<AppRecord>),
-    Action(String, Result<String>, bool, Option<Option<String>>),
+    Action(String, Result<String>, bool, Option<Box<Release>>),
 }
 
 #[derive(Clone)]
@@ -146,6 +146,7 @@ fn coordinate(
     let mut busy: HashMap<String, Arc<AtomicBool>> = HashMap::new();
     let mut checking = HashSet::new();
     let mut known_versions: HashMap<String, Option<String>> = HashMap::new();
+    let mut managed_hints = HashMap::new();
     let mut scanning = false;
     let mut pending_scan = config.auto_discover;
     let mut force_scan = false;
@@ -209,6 +210,8 @@ fn coordinate(
                                         app.retry_after = current.retry_after;
                                         app.retry_host = current.retry_host.clone();
                                         app.error = current.error.clone();
+                                        app.asset_choices = current.asset_choices.clone();
+                                        app.asset_hint = current.asset_hint.clone();
                                         if app.metadata.version.is_none() {
                                             app.metadata.version = current.metadata.version.clone();
                                         }
@@ -227,8 +230,12 @@ fn coordinate(
                                     app.error = None;
                                     app.release = None;
                                 }
+                                if let Some(hint) = managed_hints.remove(&app.id) {
+                                    app.asset_hint = Some(hint);
+                                }
                             }
                             db.apps = result.apps;
+                            managed_hints.retain(|id, _| db.apps.iter().any(|a| &a.id == id));
                             if !result.warnings.is_empty() {
                                 emit.send(Event::Notice(result.warnings.join("\n"), true));
                             }
@@ -248,20 +255,26 @@ fn coordinate(
                         current.checked_at = app.checked_at;
                         current.retry_after = app.retry_after;
                         current.retry_host = app.retry_host;
+                        current.asset_choices = app.asset_choices;
+                        current.asset_hint = app.asset_hint;
                         if config.auto_install && current.update_state == UpdateState::Available {
                             pending_auto.insert(current.id.clone());
                         }
                         dirty = true;
                     }
                 }
-                Done::Action(id, result, rescan, version) => {
+                Done::Action(id, result, rescan, installed_release) => {
                     busy.remove(&id);
                     emit.send(Event::Finished(id.clone()));
                     match result {
                         Ok(message) => {
-                            if let Some(v) = version {
+                            if let Some(release) = installed_release {
+                                let v = (!release.version.trim().is_empty())
+                                    .then(|| release.version.clone());
                                 known_versions.insert(id.clone(), v.clone());
                                 if let Some(app) = db.apps.iter_mut().find(|a| a.id == id) {
+                                    crate::providers::remember_asset(app, &release);
+                                    app.asset_choices.clear();
                                     let comparable = v.is_some();
                                     if let Some(v) = v {
                                         app.metadata.version = Some(v);
@@ -275,11 +288,23 @@ fn coordinate(
                                     };
                                 }
                             }
+                            if rescan
+                                && let Some(hint) = db
+                                    .apps
+                                    .iter()
+                                    .find(|a| a.id == id)
+                                    .and_then(|a| a.asset_hint.clone())
+                            {
+                                managed_hints.insert(id.clone(), hint);
+                            }
                             emit.send(Event::Notice(message, false));
                         }
                         Err(e) => {
-                            if e.downcast_ref::<crate::providers::rate_limit::RateLimited>()
+                            if (e
+                                .downcast_ref::<crate::providers::rate_limit::RateLimited>()
                                 .is_some()
+                                || e.downcast_ref::<crate::providers::AssetSelectionError>()
+                                    .is_some())
                                 && let Some(app) = db.apps.iter_mut().find(|a| a.id == id)
                             {
                                 crate::providers::record_check_error(app, &e);
@@ -435,7 +460,11 @@ fn coordinate(
                         emit.send(Event::Notice(e.to_string(), true));
                         continue;
                     }
+                    if app.source != source {
+                        app.asset_hint = None;
+                    }
                     app.source = source;
+                    app.asset_choices.clear();
                     app.release = None;
                     app.checked_at = None;
                     app.retry_after = None;
@@ -573,24 +602,22 @@ fn coordinate(
                     ));
                     rt.spawn(async move {
                         let permit=tokio::select! {_=async {while !cancel.load(Ordering::Relaxed) {tokio::time::sleep(Duration::from_millis(100)).await;}}=>None,p=limit.acquire()=>p.ok()};
-                        let mut version = None;
+                        let mut installed_release = None;
                         let result = async {
                             anyhow::ensure!(permit.is_some(), "Download cancelled");
                             let release = if manual {
                                 crate::providers::ensure_retry_allowed(&app)?;
-                                let source = app.source.as_ref().context("Configure an update source first")?;
                                 tokio::select! {
-                                    r=crate::providers::resolve(&http,source,&app.metadata.architecture,c.prerelease) => r?,
+                                    r=crate::providers::resolve_for_app(&http,&app,c.prerelease) => r?,
                                     _=async {while !cancel.load(Ordering::Relaxed) {tokio::time::sleep(Duration::from_millis(100)).await;}} => anyhow::bail!("Download cancelled"),
                                 }
                             } else {cached_release.context("Check for updates first")?};
                             let progress_id=id.clone();
                             let backup=crate::updater::update(&http,&app,&release,&c,cancel,move |p|e.send(Event::Progress(progress_id.clone(),p))).await?;
-                            version=(!release.version.trim().is_empty()).then_some(release.version);
+                            installed_release=Some(Box::new(release));
                             Ok(format!("{} updated. Backup: {}",app.metadata.name,backup.display()))
                         }.await;
-                        let installed_version=result.is_ok().then_some(version);
-                        let _=tx.send(Done::Action(id,result,true,installed_version));
+                        let _=tx.send(Done::Action(id,result,true,installed_release));
                     });
                 } else {
                     rt.spawn_blocking(move || {

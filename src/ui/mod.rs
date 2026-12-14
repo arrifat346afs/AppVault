@@ -5,7 +5,7 @@ pub use branding::icon_data;
 
 use crate::{
     config::Config,
-    model::{AppRecord, SourceKind, UpdateSource, UpdateState},
+    model::{AppRecord, AssetChoice, SourceKind, UpdateSource, UpdateState},
     tasks::{Backend, Command, Event},
     updater::Progress,
 };
@@ -75,6 +75,7 @@ struct SourceEditor {
     version: String,
     checksum: String,
     verified: bool,
+    choices: Vec<AssetChoice>,
 }
 impl SourceEditor {
     fn for_app(app: &AppRecord) -> Self {
@@ -99,6 +100,7 @@ impl SourceEditor {
             version: s.version.unwrap_or_default(),
             checksum: s.checksum.unwrap_or_default(),
             verified: s.verified,
+            choices: app.asset_choices.clone(),
         }
     }
 
@@ -763,7 +765,11 @@ impl AppVault {
                 {
                     self.backend.send(Command::Update(app.id.clone()));
                 }
-                if app.source.as_ref().is_none_or(|s| !s.verified) {
+                if app.update_state == UpdateState::NeedsAssetSelection {
+                    if theme::action(ui, "Choose file", ButtonKind::Secondary, true).clicked() {
+                        self.edit_source(app);
+                    }
+                } else if app.source.as_ref().is_none_or(|s| !s.verified) {
                     if theme::action(
                         ui,
                         if app.source.is_some() {
@@ -1101,17 +1107,24 @@ impl AppVault {
                     ui.label(if source.kind==SourceKind::Direct {"AppImage download URL"}else {"Source URL"});
                     let hint=if source.kind==SourceKind::GitHub {"https://github.com/owner/repository"}else {"https://example.org/download/linux"};
                     let edited=ui.add_sized([480.,34.],egui::TextEdit::singleline(&mut source.url).hint_text(hint));
+                    if edited.changed() { source.choices.clear(); }
                     if edited.changed() && source.kind==SourceKind::Direct && source.effective_kind()==SourceKind::GitHub {
                         source.kind=SourceKind::GitHub;source.version.clear();source.checksum.clear();
                     }
                     if source.kind==SourceKind::GitHub {
-                        ui.label(RichText::new("Save this repository once. Future checks find the newest compatible AppImage automatically.").small().color(ACCENT));
+                        ui.label(RichText::new("Save this repository once. AppVault automatically selects the matching AppImage and follows future releases. No file pattern is needed.").small().color(ACCENT));
                     }
                     if source.kind==SourceKind::Direct {
                         ui.label(RichText::new("Paste an AppImage download link, or a GitHub repository / Releases link to follow future versions automatically.").small().weak());
                     }
                     if matches!(source.kind,SourceKind::GitHub|SourceKind::GitLab|SourceKind::AppStream) {
-                        ui.label("Release asset pattern (optional; * and ? supported)");ui.text_edit_singleline(&mut source.pattern);
+                        if !source.choices.is_empty() {
+                            ui.label("Choose the release file to follow");
+                            ui.label(RichText::new("These variants could not be distinguished automatically. Select one file; AppVault remembers the choice for future releases. No pattern is needed.").small().weak());
+                            for choice in &source.choices {
+                                ui.radio_value(&mut source.pattern, choice.pattern.clone(), &choice.name);
+                            }
+                        }
                     }
                     if matches!(source.kind,SourceKind::Direct|SourceKind::Zsync) {
                         ui.label("Available version (optional)");ui.text_edit_singleline(&mut source.version);
@@ -1119,6 +1132,12 @@ impl AppVault {
                     }
                     if source.kind==SourceKind::Direct {ui.label("SHA-256 checksum (optional)");ui.text_edit_singleline(&mut source.checksum);}
                     egui::CollapsingHeader::new("Advanced options").show(ui,|ui| {
+                        if matches!(source.kind,SourceKind::GitHub|SourceKind::GitLab|SourceKind::AppStream) {
+                            ui.label("Custom release file rule (optional override)");
+                            ui.text_edit_singleline(&mut source.pattern);
+                            ui.label(RichText::new("Leave empty for automatic matching. Existing custom rules remain supported.").small().weak());
+                            if !source.pattern.is_empty() && ui.button("Use automatic matching").clicked() { source.pattern.clear(); }
+                        }
                         if source.kind==SourceKind::GitHub {ui.label("Release tag (optional)");ui.text_edit_singleline(&mut source.release_tag);}
                         ui.label("Trusted signing key fingerprint (optional; key must be in your GPG keyring)");ui.text_edit_singleline(&mut source.fingerprint);
                     });
@@ -1375,6 +1394,7 @@ fn status(ui: &mut egui::Ui, app: &AppRecord) {
             UpdateState::NeedsConfirmation => "Confirm source",
             UpdateState::UnknownVersion => "Unknown version",
             UpdateState::Checking => "Checking…",
+            UpdateState::NeedsAssetSelection => "Choose release file",
             _ => app.update_state.label(),
         }
     };

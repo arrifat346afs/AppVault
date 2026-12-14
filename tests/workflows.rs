@@ -89,6 +89,7 @@ fn sandbox_workflows() {
     assert_eq!(updater::backups(&record(&p)).len(), 2);
     removal_workflows(&root.join("removal-workflows"));
     network_workflows(&apps, &cfg);
+    multipart_workflow(&root.join("multipart-workflow"), &cfg);
     signature_workflow(&apps, &cfg);
     coordinator_workflow(&apps, cfg);
     dynamic_github_workflow();
@@ -592,6 +593,145 @@ fn network_workflows(apps: &std::path::Path, cfg: &Config) {
         assert_eq!(unconfigured.update_state, UpdateState::NeedsConfirmation);
     });
 }
+fn multipart_workflow(root: &std::path::Path, cfg: &Config) {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir(root).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .danger_accept_invalid_certs(true)
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for case in [
+            "success",
+            "http-error",
+            "whole-checksum",
+            "part-checksum",
+            "cancel",
+            "wrong-architecture",
+        ] {
+            let path = root.join(format!("{case}.AppImage"));
+            fixture(&path, Some("1.0"), 62);
+            let mut app = record(&path);
+            app.source = Some(source());
+            let original = fs::read(&path).unwrap();
+            let payload_path = root.join("replacement-payload");
+            fixture(
+                &payload_path,
+                Some("2.0"),
+                if case == "wrong-architecture" {
+                    183
+                } else {
+                    62
+                },
+            );
+            let payload = fs::read(&payload_path).unwrap();
+            let (first, second) = payload.split_at(payload.len() / 2);
+            let base = "App-2.0-x86_64.AppImage";
+            let parts = [first, second]
+                .into_iter()
+                .enumerate()
+                .map(|(index, bytes)| ReleasePart {
+                    url: tls_server(
+                        if case == "http-error" && index == 1 {
+                            "500 Internal Server Error"
+                        } else {
+                            "200 OK"
+                        },
+                        bytes.to_vec(),
+                        None,
+                    ),
+                    asset_name: format!("{base}.part{index:02}"),
+                    size: Some(bytes.len() as u64),
+                    checksum: Some(if case == "part-checksum" && index == 1 {
+                        "0".repeat(64)
+                    } else {
+                        hex::encode(Sha256::digest(bytes))
+                    }),
+                })
+                .collect::<Vec<_>>();
+            let release = Release {
+                version: "2.0".into(),
+                url: parts[0].url.clone(),
+                asset_name: base.into(),
+                size: Some(payload.len() as u64),
+                checksum: Some(if case == "whole-checksum" {
+                    "0".repeat(64)
+                } else {
+                    hex::encode(Sha256::digest(&payload))
+                }),
+                checksum_kind: Some("sha256".into()),
+                parts,
+                ..Default::default()
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_on_progress = cancel.clone();
+            let result = updater::update(&client, &app, &release, cfg, cancel, move |progress| {
+                if case == "cancel" && progress.phase == "Downloading part 2/2" {
+                    cancel_on_progress.store(true, Ordering::Relaxed);
+                }
+            })
+            .await;
+            if case == "success" {
+                let backup = result.unwrap();
+                assert_eq!(fs::read(&path).unwrap(), payload);
+                assert_eq!(fs::read(backup).unwrap(), original);
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o751
+                );
+            } else {
+                assert!(result.is_err(), "{case}");
+                assert_eq!(fs::read(&path).unwrap(), original, "{case}");
+                assert!(updater::backups(&app).is_empty(), "{case}");
+            }
+            assert!(!fs::read_dir(root).unwrap().flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".appvault-download-")
+            }));
+        }
+
+        // Never fetch split files without integrity evidence for the whole image.
+        let path = root.join("no-checksum.AppImage");
+        fixture(&path, Some("1.0"), 62);
+        let mut app = record(&path);
+        app.source = Some(source());
+        let original = fs::read(&path).unwrap();
+        let release = Release {
+            url: "https://example.invalid/part00".into(),
+            asset_name: "App.AppImage".into(),
+            parts: (0..2)
+                .map(|index| ReleasePart {
+                    url: format!("https://example.invalid/part{index:02}"),
+                    asset_name: format!("App.AppImage.part{index:02}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let error = updater::update(
+            &client,
+            &app,
+            &release,
+            cfg,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("require a checksum or signature")
+        );
+        assert_eq!(fs::read(path).unwrap(), original);
+    });
+}
+
 fn coordinator_workflow(apps: &std::path::Path, mut cfg: Config) {
     use appvault::tasks::{Backend, Command, Event};
     cfg.auto_integrate = false;

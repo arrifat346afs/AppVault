@@ -4,6 +4,38 @@ use common::*;
 use std::{fs, io::Write, os::unix::fs::PermissionsExt};
 
 #[test]
+fn automatic_asset_hint_survives_a_forced_refresh_but_not_external_replacement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("App.AppImage");
+    fixture(&path, Some("1.0"), 62);
+    let mut app = record(&path);
+    app.source = Some(source());
+    providers::remember_asset(
+        &mut app,
+        &Release {
+            asset_name: "App-1.0-musl-x86_64.AppImage".into(),
+            version: "1.0".into(),
+            ..Default::default()
+        },
+    );
+    assert!(app.asset_hint.is_some());
+    let config = appvault::config::Config {
+        directory: tmp.path().into(),
+        auto_integrate: false,
+        ..Default::default()
+    };
+    let refreshed = scanner::scan(&config, &[app], &tmp.path().join("cache"), true).unwrap();
+    assert_eq!(
+        refreshed.apps[0].asset_hint.as_ref().unwrap().family,
+        "appmusl"
+    );
+    fixture(&path, Some("2.0.12345"), 62);
+    let replaced =
+        scanner::scan(&config, &refreshed.apps, &tmp.path().join("cache"), false).unwrap();
+    assert!(replaced.apps[0].asset_hint.is_none());
+}
+
+#[test]
 fn validates_real_payload_and_reads_only_metadata() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("Fixture App.ApPiMaGe");

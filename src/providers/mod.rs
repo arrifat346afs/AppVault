@@ -1,5 +1,6 @@
 //! Update providers resolve releases; they never install or execute anything.
 pub mod appstream;
+mod assets;
 pub mod github;
 mod github_web;
 pub mod gitlab;
@@ -7,6 +8,10 @@ pub mod rate_limit;
 pub mod zsync;
 use crate::model::{AppRecord, Metadata, Release, SourceKind, UpdateSource, UpdateState};
 use anyhow::{Context, Result, bail, ensure};
+pub(crate) use assets::choose_for;
+pub use assets::remember_asset;
+pub(crate) use assets::split_name as split_asset_name;
+pub use assets::{AssetSelectionError, choose};
 use std::{future::Future, pin::Pin, time::Duration};
 
 pub type ProviderFuture<'a> = Pin<Box<dyn Future<Output = Result<Release>> + Send + 'a>>;
@@ -18,6 +23,17 @@ pub trait UpdateProvider: Send + Sync {
         arch: &'a str,
         prerelease: bool,
     ) -> ProviderFuture<'a>;
+
+    fn resolve_for<'a>(
+        &'a self,
+        client: &'a reqwest::Client,
+        source: &'a UpdateSource,
+        arch: &'a str,
+        prerelease: bool,
+        _app: Option<&'a AppRecord>,
+    ) -> ProviderFuture<'a> {
+        self.resolve(client, source, arch, prerelease)
+    }
 }
 pub fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
@@ -150,13 +166,17 @@ pub fn ensure_retry_allowed(app: &AppRecord) -> Result<()> {
     Ok(())
 }
 pub fn record_check_error(app: &mut AppRecord, error: &anyhow::Error) {
+    let selection = error.downcast_ref::<AssetSelectionError>();
+    app.asset_choices = selection.map(|e| e.choices.clone()).unwrap_or_default();
     app.retry_after = error
         .downcast_ref::<rate_limit::RateLimited>()
         .map(|e| e.retry_at);
     app.retry_host = error
         .downcast_ref::<rate_limit::RateLimited>()
         .map(|e| e.host.clone());
-    app.update_state = if app.retry_after.is_some() {
+    app.update_state = if !app.asset_choices.is_empty() {
+        UpdateState::NeedsAssetSelection
+    } else if app.retry_after.is_some() {
         UpdateState::RateLimited
     } else {
         UpdateState::Failed
@@ -224,15 +244,52 @@ pub async fn resolve(
     arch: &str,
     prerelease: bool,
 ) -> Result<Release> {
+    resolve_inner(client, s, arch, prerelease, None).await
+}
+
+pub async fn resolve_for_app(
+    client: &reqwest::Client,
+    app: &AppRecord,
+    prerelease: bool,
+) -> Result<Release> {
+    let source = app
+        .source
+        .as_ref()
+        .context("Configure an update source first")?;
+    resolve_inner(
+        client,
+        source,
+        &app.metadata.architecture,
+        prerelease,
+        Some(app),
+    )
+    .await
+}
+
+async fn resolve_inner(
+    client: &reqwest::Client,
+    s: &UpdateSource,
+    arch: &str,
+    prerelease: bool,
+    app: Option<&AppRecord>,
+) -> Result<Release> {
     ensure!(s.verified, "Confirm the update source before contacting it");
     https(&s.url)?;
     let release = match s.kind {
-        SourceKind::GitHub => github::GitHub.resolve(client, s, arch, prerelease).await?,
-        SourceKind::GitLab => gitlab::GitLab.resolve(client, s, arch, prerelease).await?,
+        SourceKind::GitHub => {
+            github::GitHub
+                .resolve_for(client, s, arch, prerelease, app)
+                .await?
+        }
+        SourceKind::GitLab => {
+            gitlab::GitLab
+                .resolve_for(client, s, arch, prerelease, app)
+                .await?
+        }
         SourceKind::Zsync => zsync::Zsync.resolve(client, s, arch, prerelease).await?,
         SourceKind::AppStream => {
             appstream::AppStream
-                .resolve(client, s, arch, prerelease)
+                .resolve_for(client, s, arch, prerelease, app)
                 .await?
         }
         SourceKind::Direct => {
@@ -281,7 +338,7 @@ pub async fn check(client: &reqwest::Client, app: &mut AppRecord, prerelease: bo
     app.retry_after = None;
     app.retry_host = None;
     app.checked_at = Some(crate::updater::now());
-    match resolve(client, source, &app.metadata.architecture, prerelease).await {
+    match resolve_for_app(client, app, prerelease).await {
         Ok(release) => {
             if source.kind == SourceKind::GitHub {
                 app.retry_after = rate_limit::retry_at("api.github.com");
@@ -295,6 +352,8 @@ pub async fn check(client: &reqwest::Client, app: &mut AppRecord, prerelease: bo
                     None => UpdateState::UnknownVersion,
                 },
             };
+            remember_asset(app, &release);
+            app.asset_choices.clear();
             app.release = Some(release);
         }
         Err(e) => {
@@ -367,36 +426,4 @@ pub fn glob(pattern: &str, value: &str) -> bool {
         i += 1;
     }
     i == p.len()
-}
-pub fn choose(mut assets: Vec<Release>, s: &UpdateSource, arch: &str) -> Result<Release> {
-    assets.retain(|r| compatible(&r.asset_name, arch) && glob(&s.asset_pattern, &r.asset_name));
-    // Prefer architecture-labelled assets; unlabelled alternatives are ambiguous.
-    let tags = [
-        "x86_64", "amd64", "x64", "aarch64", "arm64", "i386", "i686", "armv7", "armhf", "riscv64",
-    ];
-    let explicit: Vec<_> = assets
-        .iter()
-        .filter(|a| {
-            tags.iter()
-                .any(|tag| a.asset_name.to_ascii_lowercase().contains(tag))
-        })
-        .cloned()
-        .collect();
-    if !explicit.is_empty() {
-        assets = explicit;
-    }
-    // Prefer the image itself over a matching zsync control file.
-    if assets
-        .iter()
-        .any(|a| a.asset_name.to_lowercase().ends_with(".appimage"))
-    {
-        assets.retain(|a| a.asset_name.to_lowercase().ends_with(".appimage"));
-    }
-    if assets.len() != 1 {
-        bail!(
-            "Expected one compatible release asset; found {}. Configure an exact asset pattern.",
-            assets.len()
-        );
-    }
-    Ok(assets.remove(0))
 }
