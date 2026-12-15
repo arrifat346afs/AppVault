@@ -37,6 +37,16 @@ pub enum Command {
     OpenFolder(PathBuf),
     LoadIcon(String, PathBuf),
     Shutdown,
+    SelfManage(SelfTask),
+    DismissSelfInstall,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelfTask {
+    Refresh,
+    Install,
+    Check,
+    Update,
+    Rollback,
 }
 pub enum Event {
     Snapshot(Vec<AppRecord>),
@@ -46,11 +56,14 @@ pub enum Event {
     Progress(String, Progress),
     Finished(String),
     Icon(String, Vec<u8>, [usize; 2]),
+    SelfStatus(Box<crate::self_manage::Status>),
+    SelfBusy(bool),
 }
 enum Done {
     Scan(Result<crate::scanner::ScanResult>),
     Check(Box<AppRecord>),
     Action(String, Result<String>, bool, Option<Box<Release>>),
+    SelfAction(SelfTask, Result<Box<crate::self_manage::Status>>),
 }
 
 #[derive(Clone)]
@@ -147,6 +160,8 @@ fn coordinate(
     let mut checking = HashSet::new();
     let mut known_versions: HashMap<String, Option<String>> = HashMap::new();
     let mut managed_hints = HashMap::new();
+    let mut pending_self_task = None;
+    let mut self_check_record = None;
     let mut scanning = false;
     let mut pending_scan = config.auto_discover;
     let mut force_scan = false;
@@ -158,6 +173,7 @@ fn coordinate(
     let mut download_limit = Arc::new(tokio::sync::Semaphore::new(config.download_concurrency));
     let check_limit = Arc::new(tokio::sync::Semaphore::new(4));
     emit.send(Event::Snapshot(db.apps.clone()));
+    let _ = self_tx.send(Command::SelfManage(SelfTask::Refresh));
     loop {
         if rewatch {
             watch_stop.store(true, Ordering::Relaxed);
@@ -192,6 +208,53 @@ fn coordinate(
         }
         while let Ok(done) = done_rx.try_recv() {
             match done {
+                Done::SelfAction(task, result) => {
+                    busy.remove(crate::self_manage::ID);
+                    emit.send(Event::Finished(crate::self_manage::ID.into()));
+                    emit.send(Event::SelfBusy(false));
+                    match result {
+                        Ok(status) => {
+                            self_check_record = status.installed.clone();
+                            let auto_check = matches!(
+                                task,
+                                SelfTask::Refresh | SelfTask::Install | SelfTask::Rollback
+                            ) && config.auto_check
+                                && status.installed.as_ref().is_some_and(|a| {
+                                    a.checked_at.is_none_or(|t| {
+                                        crate::updater::now().saturating_sub(t)
+                                            >= config.check_interval_hours as u64 * 3600
+                                    })
+                                });
+                            if task == SelfTask::Install {
+                                config.self_install_prompt_dismissed = true;
+                                if let Err(e) = config.save() {
+                                    emit.send(Event::Notice(format!("AppVault installed; preference could not be saved: {e:#}"), true));
+                                }
+                                emit.send(Event::Config(config.clone()));
+                                emit.send(Event::Notice("AppVault installed in Applications with its desktop launcher. Open it from your application menu next time.".into(), false));
+                            }
+                            if matches!(
+                                task,
+                                SelfTask::Install | SelfTask::Update | SelfTask::Rollback
+                            ) {
+                                pending_scan = true;
+                            }
+                            if matches!(task, SelfTask::Update | SelfTask::Rollback) {
+                                emit.send(Event::Notice("AppVault's installed AppImage was updated. Close this window and reopen AppVault from your application menu.".into(), false));
+                            }
+                            emit.send(Event::SelfStatus(status));
+                            if auto_check && pending_self_task.is_none() {
+                                pending_self_task = Some(SelfTask::Check);
+                            }
+                        }
+                        Err(e) => {
+                            emit.send(Event::Notice(format!("AppVault: {e:#}"), true));
+                            if task != SelfTask::Refresh && pending_self_task.is_none() {
+                                pending_self_task = Some(SelfTask::Refresh);
+                            }
+                        }
+                    }
+                }
                 Done::Scan(result) => {
                     scanning = false;
                     emit.send(Event::Scanning(false));
@@ -332,6 +395,18 @@ fn coordinate(
             last_schedule = Instant::now();
             let interval = config.check_interval_hours as u64 * 3600;
             let now = crate::updater::now();
+            if pending_self_task.is_none()
+                && !busy.contains_key(crate::self_manage::ID)
+                && self_check_record.as_ref().is_some_and(|app| {
+                    crate::providers::retry_ready(app, now)
+                        && (app.retry_after.is_some_and(|t| t <= now)
+                            || app
+                                .checked_at
+                                .is_none_or(|t| now.saturating_sub(t) >= interval))
+                })
+            {
+                pending_self_task = Some(SelfTask::Check);
+            }
             for app in &db.apps {
                 if app.source.as_ref().is_some_and(|s| s.verified)
                     && crate::providers::retry_ready(app, now)
@@ -359,12 +434,89 @@ fn coordinate(
                 let _ = self_tx.send(Command::Update(id));
             }
         }
+        if !scanning
+            && busy.is_empty()
+            && let Some(task) = pending_self_task.take()
+        {
+            let _ = self_tx.send(Command::SelfManage(task));
+        }
         let command = match rx.recv_timeout(Duration::from_millis(80)) {
             Ok(c) => c,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(_) => break,
         };
         match command {
+            Command::DismissSelfInstall => {
+                config.self_install_prompt_dismissed = true;
+                if let Err(e) = config.save() {
+                    emit.send(Event::Notice(
+                        format!("Could not save preference: {e:#}"),
+                        true,
+                    ));
+                }
+                emit.send(Event::Config(config.clone()));
+            }
+            Command::SelfManage(task) => {
+                if busy.contains_key(crate::self_manage::ID) {
+                    if !matches!(task, SelfTask::Refresh | SelfTask::Check) {
+                        pending_self_task = Some(task);
+                    }
+                    continue;
+                }
+                if task != SelfTask::Refresh && (scanning || !busy.is_empty()) {
+                    pending_self_task = Some(task);
+                    emit.send(Event::SelfBusy(true));
+                    emit.send(Event::Notice(
+                        "AppVault's task is queued until current tasks finish".into(),
+                        false,
+                    ));
+                    continue;
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                busy.insert(crate::self_manage::ID.into(), cancel.clone());
+                emit.send(Event::SelfBusy(true));
+                let tx = done_tx.clone();
+                let c = config.clone();
+                let http = client.clone();
+                let e = emit.clone();
+                if task == SelfTask::Update {
+                    emit.send(Event::Progress(
+                        crate::self_manage::ID.into(),
+                        Progress {
+                            phase: "Resolving AppVault release".into(),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                rt.spawn(async move {
+                    let result = async {
+                        match task {
+                            SelfTask::Refresh => {
+                                tokio::task::spawn_blocking(crate::self_manage::status).await?
+                            }
+                            SelfTask::Install => {
+                                tokio::task::spawn_blocking(move || crate::self_manage::install(&c))
+                                    .await?
+                            }
+                            SelfTask::Rollback => {
+                                tokio::task::spawn_blocking(move || {
+                                    crate::self_manage::rollback(&c)
+                                })
+                                .await?
+                            }
+                            SelfTask::Check => crate::self_manage::check(&http, c.prerelease).await,
+                            SelfTask::Update => {
+                                crate::self_manage::update(&http, &c, cancel, move |p| {
+                                    e.send(Event::Progress(crate::self_manage::ID.into(), p))
+                                })
+                                .await
+                            }
+                        }
+                    }
+                    .await;
+                    let _ = tx.send(Done::SelfAction(task, result.map(Box::new)));
+                });
+            }
             Command::Shutdown => break,
             Command::Scan(force) => {
                 pending_scan = true;
@@ -405,6 +557,9 @@ fn coordinate(
                 }
             }
             Command::Cancel(id) => {
+                if id == crate::self_manage::ID && pending_self_task.take().is_some() {
+                    emit.send(Event::SelfBusy(false));
+                }
                 if let Some(cancel) = busy.get(&id) {
                     cancel.store(true, Ordering::Relaxed);
                 }
@@ -541,6 +696,13 @@ fn coordinate(
                 }
             }
             action => {
+                if busy.contains_key(crate::self_manage::ID) {
+                    emit.send(Event::Notice(
+                        "Wait for AppVault's current task before changing application files".into(),
+                        true,
+                    ));
+                    continue;
+                }
                 let id = match &action {
                     Command::Update(id)
                     | Command::Download(id, _)

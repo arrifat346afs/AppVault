@@ -6,6 +6,7 @@ pub mod metadata;
 pub mod model;
 pub mod providers;
 pub mod scanner;
+pub mod self_manage;
 pub mod storage;
 pub mod tasks;
 pub mod ui;

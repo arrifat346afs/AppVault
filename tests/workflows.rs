@@ -92,7 +92,169 @@ fn sandbox_workflows() {
     multipart_workflow(&root.join("multipart-workflow"), &cfg);
     signature_workflow(&apps, &cfg);
     coordinator_workflow(&apps, cfg);
+    self_management_workflow(&root.join("self-management"));
     dynamic_github_workflow();
+}
+
+fn self_management_workflow(root: &std::path::Path) {
+    use appvault::self_manage;
+    use sha2::{Digest, Sha256};
+    let (machine, arch) = match std::env::consts::ARCH {
+        "x86_64" => (62, "x86_64"),
+        "aarch64" => (183, "aarch64"),
+        "x86" => (3, "i686"),
+        "arm" => (40, "arm"),
+        "riscv64" => (243, "riscv64"),
+        _ => return,
+    };
+    fs::create_dir(root).unwrap();
+    let downloads = root.join("Downloads with spaces");
+    fs::create_dir(&downloads).unwrap();
+    let image = downloads.join("AppVault download.AppImage");
+    fixture_named(&image, Some(env!("CARGO_PKG_VERSION")), machine, "AppVault");
+    let original = fs::read(&image).unwrap();
+    let cfg = Config {
+        directory: root.join("My Applications"),
+        auto_check: false,
+        ..Default::default()
+    };
+    fs::create_dir(&cfg.directory).unwrap();
+    let installed = cfg.directory.join("AppVault.AppImage");
+    fs::write(&installed, b"another file").unwrap();
+    assert!(self_manage::install_image(&image, &cfg).is_err());
+    assert_eq!(fs::read(&image).unwrap(), original);
+    assert_eq!(fs::read(&installed).unwrap(), b"another file");
+    fs::remove_file(&installed).unwrap();
+
+    // A foreign launcher must not be broken by moving its existing target.
+    let foreign = appvault::config::data_home().join("applications/self-foreign.desktop");
+    let foreign_text = format!(
+        "[Desktop Entry]\nName=AppVault\nExec={}\n",
+        desktop::quoted_exec(&image).unwrap()
+    );
+    fs::write(&foreign, &foreign_text).unwrap();
+    assert!(self_manage::install_image(&image, &cfg).is_err());
+    assert!(image.exists());
+    assert!(!installed.exists());
+    assert_eq!(fs::read_to_string(&foreign).unwrap(), foreign_text);
+    fs::remove_file(foreign).unwrap();
+
+    self_manage::install_image(&image, &cfg).unwrap();
+    assert!(!image.exists()); // The original is removed after installation succeeds.
+    assert_eq!(fs::read(&installed).unwrap(), original);
+    let state = self_manage::status().unwrap();
+    let app = state.installed.unwrap();
+    assert_eq!(app.path, installed);
+    assert_eq!(app.source.as_ref().unwrap().url, self_manage::REPOSITORY);
+    assert!(app.source.as_ref().unwrap().verified);
+    let entry = appvault::config::data_home().join("applications/io.appvault.AppVault.desktop");
+    assert!(desktop::is_owned(&entry));
+    let text = fs::read_to_string(&entry).unwrap();
+    assert!(desktop::references(&text, &installed));
+    assert!(text.contains("Icon=io.appvault.AppVault"));
+    assert!(
+        appvault::config::data_home()
+            .join("icons/hicolor/256x256/apps/io.appvault.AppVault.png")
+            .exists()
+    );
+    let before_inode = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&installed).unwrap());
+    self_manage::install_image(&installed, &cfg).unwrap();
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::ino(&fs::metadata(&installed).unwrap()),
+        before_inode
+    );
+    assert!(
+        scanner::scan(&cfg, &[], &root.join("icons"), false)
+            .unwrap()
+            .apps
+            .is_empty()
+    );
+
+    let payload_path = root.join("new-package");
+    fixture_named(&payload_path, Some("9.0.0"), machine, "AppVault");
+    let payload = fs::read(payload_path).unwrap();
+    let asset_url = tls_server("200 OK", payload.clone(), None);
+    let data = serde_json::json!([{
+        "tag_name":"v9.0.0", "draft":false, "prerelease":false,
+        "assets":[{"name":format!("AppVault-9.0.0-{arch}.AppImage"), "browser_download_url":asset_url,
+            "size":payload.len(), "digest":format!("sha256:{}",hex::encode(Sha256::digest(&payload)))}]
+    }]);
+    let api_url = tls_server("200 OK", serde_json::to_vec(&data).unwrap(), None);
+    let port = url::Url::parse(&api_url).unwrap().port().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .danger_accept_invalid_certs(true)
+        .resolve("api.github.com", ([127, 0, 0, 1], port).into())
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let registry = appvault::config::state_dir().join("self-installation.json");
+    let old_registration = fs::read(&registry).unwrap();
+    let updated = rt
+        .block_on(self_manage::update(
+            &client,
+            &cfg,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        ))
+        .unwrap();
+    assert_eq!(fs::read(&installed).unwrap(), payload);
+    assert!(updated.restart_required);
+    assert!(updated.can_rollback);
+    // Simulate an exit after atomic replacement but before updating registration.
+    let old: serde_json::Value = serde_json::from_slice(&old_registration).unwrap();
+    fs::write(&registry, old_registration).unwrap();
+    let pending = appvault::config::state_dir().join("self-update-pending.json");
+    fs::write(&pending, serde_json::to_vec(&serde_json::json!({"path":installed,"previous_sha256":old["sha256"],"next_sha256":hex::encode(Sha256::digest(&payload)),"version":"9.0.0"})).unwrap()).unwrap();
+    assert_eq!(
+        self_manage::status()
+            .unwrap()
+            .installed
+            .unwrap()
+            .metadata
+            .version
+            .as_deref(),
+        Some("9.0.0")
+    );
+    assert!(!pending.exists());
+    assert_eq!(
+        updated
+            .installed
+            .as_ref()
+            .unwrap()
+            .metadata
+            .version
+            .as_deref(),
+        Some("v9.0.0")
+    );
+    assert!(desktop::references(
+        &fs::read_to_string(&entry).unwrap(),
+        &installed
+    ));
+    assert_eq!(
+        fs::read(
+            updater::backups(updated.installed.as_ref().unwrap())
+                .first()
+                .unwrap()
+        )
+        .unwrap(),
+        original
+    );
+    let restored = self_manage::rollback(&cfg).unwrap();
+    assert_eq!(fs::read(&installed).unwrap(), original);
+    assert!(!restored.restart_required);
+    assert!(desktop::references(
+        &fs::read_to_string(&entry).unwrap(),
+        &installed
+    ));
+
+    // Hash binding prevents adopting an externally replaced file as our own update.
+    fixture_named(&installed, Some("8.0.0"), machine, "AppVault");
+    assert!(self_manage::status().is_err());
+    fs::write(&installed, original).unwrap();
+    assert!(self_manage::status().is_ok());
 }
 
 fn removal_workflows(root: &std::path::Path) {

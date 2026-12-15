@@ -46,6 +46,7 @@ pub struct Config {
     pub animations: bool,
     pub download_concurrency: usize,
     pub auto_install: bool,
+    pub self_install_prompt_dismissed: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -64,6 +65,7 @@ impl Default for Config {
             animations: true,
             download_concurrency: 2,
             auto_install: false,
+            self_install_prompt_dismissed: false,
         }
     }
 }

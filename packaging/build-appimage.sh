@@ -3,18 +3,33 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 test "$(uname -m)" = x86_64 || { echo 'This runtime lock is for x86_64. Pin the matching upstream runtime for your architecture.' >&2; exit 1; }
 version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+if test "${GITHUB_REF_TYPE:-}" = tag && test "${GITHUB_REF_NAME:-}" != "v$version"; then
+    echo 'Release tag must match the Cargo.toml version (v<version>).' >&2
+    exit 1
+fi
 cargo build --release --locked --bin appvault --example package
 target_dir=${CARGO_TARGET_DIR:-target}
 mkdir -p dist packaging/AppDir/usr/bin packaging/AppDir/usr/lib packaging/AppDir/usr/share/metainfo packaging/AppDir/usr/share/applications packaging/AppDir/usr/share/pixmaps
 cp "$target_dir/release/appvault" packaging/AppDir/usr/bin/
 # Clear the previous branding in a reused staging directory.
 rm -f packaging/AppDir/appvault.desktop packaging/AppDir/appvault.svg
-cp packaging/io.appvault.AppVault.desktop packaging/AppDir/
-cp packaging/io.appvault.AppVault.desktop packaging/AppDir/usr/share/applications/
+python3 - "$version" <<'PY'
+import datetime, pathlib, sys, xml.etree.ElementTree as ET
+version=sys.argv[1]
+root=pathlib.Path('packaging/AppDir')
+desktop=pathlib.Path('packaging/io.appvault.AppVault.desktop').read_text()
+desktop='\n'.join('X-AppImage-Version='+version if line.startswith('X-AppImage-Version=') else line for line in desktop.splitlines())+'\n'
+for dest in [root/'io.appvault.AppVault.desktop', root/'usr/share/applications/io.appvault.AppVault.desktop']:
+    dest.write_text(desktop)
+tree=ET.parse('packaging/io.appvault.AppVault.metainfo.xml')
+release=tree.find('./releases/release')
+release.set('version',version)
+release.set('date',datetime.date.today().isoformat())
+tree.write(root/'usr/share/metainfo/io.appvault.AppVault.metainfo.xml',encoding='utf-8',xml_declaration=True)
+PY
 cp "Sync Package A Icon.png" packaging/AppDir/io.appvault.AppVault.png
 cp "Sync Package A Icon.png" packaging/AppDir/.DirIcon
 cp "Sync Package A Icon.png" packaging/AppDir/usr/share/pixmaps/io.appvault.AppVault.png
-cp packaging/io.appvault.AppVault.metainfo.xml packaging/AppDir/usr/share/metainfo/
 # libgcc is the only non-glibc link dependency. GL, EGL, XKB and compositor
 # libraries must come from the host, so they match its graphics stack.
 libgcc=$(ldd "$target_dir/release/appvault" | awk '/libgcc_s.so.1/ {print $3}')

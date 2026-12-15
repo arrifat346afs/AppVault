@@ -7,8 +7,11 @@ use std::{
     path::Path,
 };
 pub fn fixture(path: &Path, version: Option<&str>, arch: u16) {
+    fixture_named(path, version, arch, "Fixture App");
+}
+pub fn fixture_named(path: &Path, version: Option<&str>, arch: u16, name: &str) {
     let desktop = format!(
-        "[Desktop Entry]\nType=Application\nName=Fixture App\nComment=A real filesystem fixture\nIcon=fixture\nCategories=Utility;\nMimeType=text/plain;\n{}Exec=malicious --ignored\n",
+        "[Desktop Entry]\nType=Application\nName={name}\nComment=A real filesystem fixture\nIcon=fixture\nCategories=Utility;\nMimeType=text/plain;\n{}Exec=malicious --ignored\n",
         version
             .map(|v| format!("X-AppImage-Version={v}\n"))
             .unwrap_or_default()
@@ -21,7 +24,7 @@ pub fn fixture(path: &Path, version: Option<&str>, arch: u16) {
     )
     .unwrap();
     fs.push_file(Cursor::new(br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#40b891"/></svg>"##),"fixture.svg",NodeHeader::default()).unwrap();
-    fs.push_file(Cursor::new(br#"<component type="desktop-application"><name>Fixture App</name><summary>Fixture summary</summary><developer_name>Test Developer</developer_name><project_license>MIT</project_license><url type="homepage">https://example.org</url><url type="vcs-browser">https://github.com/example/fixture</url><releases><release version="99.0"/></releases></component>"#),"fixture.metainfo.xml",NodeHeader::default()).unwrap();
+    fs.push_file(Cursor::new(format!(r#"<component type="desktop-application"><name>{name}</name><summary>Fixture summary</summary><developer_name>Test Developer</developer_name><project_license>MIT</project_license><url type="homepage">https://example.org</url><url type="vcs-browser">https://github.com/example/fixture</url><releases><release version="99.0"/></releases></component>"#).into_bytes()),"fixture.metainfo.xml",NodeHeader::default()).unwrap();
     let mut payload = Cursor::new(vec![]);
     fs.write(&mut payload).unwrap();
     let mut elf = vec![0u8; 352];

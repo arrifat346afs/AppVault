@@ -36,7 +36,14 @@ pub fn scan(config: &Config, old: &[AppRecord], icons: &Path, force: bool) -> Re
     let index = crate::desktop::index_in(&crate::desktop::application_dirs());
     let mut apps = vec![];
     let mut warnings = vec![];
+    let self_image = crate::self_manage::installed_path();
     for path in paths {
+        if self_image
+            .as_ref()
+            .is_some_and(|p| fs::canonicalize(&path).ok().as_ref() == Some(p))
+        {
+            continue;
+        }
         let stat = match fs::metadata(&path) {
             Ok(s) => s,
             Err(e) => {

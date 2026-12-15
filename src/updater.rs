@@ -55,7 +55,7 @@ impl AppLock {
         Ok(Self { _file: file })
     }
 }
-fn assert_current(app: &AppRecord) -> Result<fs::Metadata> {
+pub(crate) fn assert_current(app: &AppRecord) -> Result<fs::Metadata> {
     let m = fs::symlink_metadata(&app.path)?;
     ensure!(
         m.is_file() && !m.file_type().is_symlink(),
@@ -128,26 +128,62 @@ fn backup_dir(app: &AppRecord) -> PathBuf {
 }
 pub fn install_validated(
     app: &AppRecord,
-    mut staging: tempfile::NamedTempFile,
+    staging: tempfile::NamedTempFile,
     retention: usize,
 ) -> Result<PathBuf> {
-    let original = assert_current(app)?;
-    ensure!(
-        !is_running(&app.path),
-        "Application appears to be running. Close it before updating."
-    );
-    let info = crate::appimage::validate(staging.path())?;
+    install_with_policy(app, staging, retention, CommitPolicy::Ordinary)
+}
+
+#[derive(Clone, Copy)]
+enum CommitPolicy {
+    Ordinary,
+    AppVault,
+}
+fn check_running(app: &AppRecord, policy: CommitPolicy) -> Result<()> {
+    match policy {
+        CommitPolicy::Ordinary => ensure!(
+            !is_running(&app.path),
+            "Application appears to be running. Close it before updating."
+        ),
+        // Only our registered, hash-matched AppImage can use atomic self-replacement.
+        // Its existing mount and process continue reading the old inode until exit.
+        CommitPolicy::AppVault => crate::self_manage::verify_managed(app)?,
+    }
+    Ok(())
+}
+pub(crate) fn validate_replacement(app: &AppRecord, path: &Path) -> Result<()> {
+    let info = crate::appimage::validate(path)?;
     ensure!(
         info.architecture == app.metadata.architecture,
         "Replacement architecture differs from installed application"
     );
-    // Parse the replacement filesystem before committing, not just its signature.
     if info.format == 2 {
         backhand::FilesystemReader::from_reader_with_offset(
-            std::io::BufReader::new(fs::File::open(staging.path())?),
+            std::io::BufReader::new(fs::File::open(path)?),
             info.offset,
         )
         .context("Replacement filesystem is malformed")?;
+    }
+    Ok(())
+}
+fn install_with_policy(
+    app: &AppRecord,
+    mut staging: tempfile::NamedTempFile,
+    retention: usize,
+    policy: CommitPolicy,
+) -> Result<PathBuf> {
+    let original = assert_current(app)?;
+    check_running(app, policy)?;
+    validate_replacement(app, staging.path())?;
+    if matches!(policy, CommitPolicy::AppVault) {
+        let icons = tempfile::tempdir()?;
+        let metadata =
+            crate::metadata::inspect(staging.path(), icons.path(), crate::self_manage::ID)?;
+        ensure!(
+            metadata.name == "AppVault",
+            "The self-update payload is not an AppVault package; original retained"
+        );
+        crate::self_manage::prepare_commit(app, staging.path(), metadata.version)?;
     }
     staging
         .as_file()
@@ -175,10 +211,7 @@ pub fn install_validated(
         ))?;
     backup.as_file().sync_all()?;
     assert_current(app)?;
-    ensure!(
-        !is_running(&app.path),
-        "Application started during update. Close it and retry."
-    );
+    check_running(app, policy)?;
     let (_, backup_path) = backup.keep()?;
     fs::File::open(&dir)?.sync_all()?;
     // NamedTempFile is in the same directory/filesystem as the original. rename(2)
@@ -206,6 +239,45 @@ pub async fn update(
     cancel: Arc<AtomicBool>,
     progress: impl Fn(Progress) + Send + Sync + 'static,
 ) -> Result<PathBuf> {
+    update_with_policy(
+        client,
+        app,
+        release,
+        config,
+        cancel,
+        progress,
+        CommitPolicy::Ordinary,
+    )
+    .await
+}
+pub(crate) async fn update_self(
+    client: &reqwest::Client,
+    app: &AppRecord,
+    release: &Release,
+    config: &Config,
+    cancel: Arc<AtomicBool>,
+    progress: impl Fn(Progress) + Send + Sync + 'static,
+) -> Result<PathBuf> {
+    update_with_policy(
+        client,
+        app,
+        release,
+        config,
+        cancel,
+        progress,
+        CommitPolicy::AppVault,
+    )
+    .await
+}
+async fn update_with_policy(
+    client: &reqwest::Client,
+    app: &AppRecord,
+    release: &Release,
+    config: &Config,
+    cancel: Arc<AtomicBool>,
+    progress: impl Fn(Progress) + Send + Sync + 'static,
+    policy: CommitPolicy,
+) -> Result<PathBuf> {
     let _lock = AppLock::acquire(&app.id)?;
     ensure!(
         app.source.as_ref().is_some_and(|s| s.verified),
@@ -213,10 +285,7 @@ pub async fn update(
     );
     crate::providers::https(&release.url)?;
     assert_current(app)?;
-    ensure!(
-        !is_running(&app.path),
-        "Application appears to be running. Close it before updating."
-    );
+    check_running(app, policy)?;
     let mut staging = tempfile::Builder::new()
         .prefix(".appvault-download-")
         .tempfile_in(app.path.parent().context("No application directory")?)?;
@@ -393,7 +462,7 @@ pub async fn update(
             verify_signature(staging.path(), signature.path(), pinned.as_deref())?;
         }
         ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");
-        install_validated(&app, staging, retention)
+        install_with_policy(&app, staging, retention, policy)
     })
     .await?
 }
@@ -466,12 +535,18 @@ fn verify_signature(image: &Path, signature: &Path, pinned: Option<&str>) -> Res
     );
     Ok(())
 }
-async fn wait_cancel(cancel: Arc<AtomicBool>) {
+pub(crate) async fn wait_cancel(cancel: Arc<AtomicBool>) {
     while !cancel.load(Ordering::Relaxed) {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 pub fn rollback(app: &AppRecord, config: &Config) -> Result<PathBuf> {
+    rollback_with_policy(app, config, CommitPolicy::Ordinary)
+}
+pub(crate) fn rollback_self(app: &AppRecord, config: &Config) -> Result<PathBuf> {
+    rollback_with_policy(app, config, CommitPolicy::AppVault)
+}
+fn rollback_with_policy(app: &AppRecord, config: &Config, policy: CommitPolicy) -> Result<PathBuf> {
     let _lock = AppLock::acquire(&app.id)?;
     let previous = backups(app)
         .first()
@@ -480,7 +555,7 @@ pub fn rollback(app: &AppRecord, config: &Config) -> Result<PathBuf> {
     let mut stage =
         tempfile::NamedTempFile::new_in(app.path.parent().context("No application directory")?)?;
     std::io::copy(&mut fs::File::open(previous)?, stage.as_file_mut())?;
-    install_validated(app, stage, config.backup_retention)
+    install_with_policy(app, stage, config.backup_retention, policy)
 }
 #[derive(Debug, Default)]
 pub struct RemovalReport {

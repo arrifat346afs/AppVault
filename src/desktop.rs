@@ -398,3 +398,67 @@ fn refresh(dir: &Path) {
         .stderr(std::process::Stdio::null())
         .status();
 }
+
+/// Register AppVault itself with a stable desktop ID matching its Wayland app ID.
+/// Existing entries owned by another tool are reused without changing them.
+pub fn integrate_appvault(image: &Path, version: &str) -> Result<PathBuf> {
+    let index = index_in(&application_dirs());
+    let existing = find(&index, image);
+    if let Some(external) = existing.iter().find(|p| !is_owned(p)) {
+        return Ok(external.clone());
+    }
+    let dir = config::data_home().join("applications");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("io.appvault.AppVault.desktop");
+    ensure!(
+        !path.exists() || is_owned(&path),
+        "An externally managed AppVault desktop entry already exists at {}; it was retained",
+        path.display()
+    );
+    let icon = config::data_home().join("icons/hicolor/256x256/apps/io.appvault.AppVault.png");
+    fs::create_dir_all(icon.parent().unwrap())?;
+    let mut icon_file = tempfile::NamedTempFile::new_in(icon.parent().unwrap())?;
+    image::load_from_memory(include_bytes!("../Sync Package A Icon.png"))?
+        .resize_exact(256, 256, image::imageops::FilterType::Lanczos3)
+        .write_to(icon_file.as_file_mut(), image::ImageFormat::Png)?;
+    icon_file.as_file().sync_all()?;
+    icon_file.persist(&icon)?;
+    fs::File::open(icon.parent().unwrap())?.sync_all()?;
+    fs::File::open(config::data_home().join("icons/hicolor"))?
+        .set_modified(std::time::SystemTime::now())?;
+    let text = format!(
+        "[Desktop Entry]\nType=Application\nName=AppVault\nComment=Discover, integrate and update your AppImages\nExec={}\nTryExec={}\nIcon=io.appvault.AppVault\nTerminal=false\nCategories=Settings;PackageManager;\nStartupWMClass=io.appvault.AppVault\nX-AppImage-Version={}\nX-AppVault-Id=appvault-self\n",
+        quoted_exec(image)?,
+        clean(image.to_str().context("Non-UTF-8 AppImage path")?),
+        clean(version)
+    );
+    let mut owners = ownership()?;
+    if path.exists() {
+        ensure!(
+            is_owned(&path),
+            "AppVault desktop entry changed during integration; it was retained"
+        );
+        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+        use std::io::Write;
+        temp.write_all(text.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(&path)?;
+    } else {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    owners.insert(path.clone(), digest(text.as_bytes()));
+    crate::storage::atomic_json(&ownership_path(), &owners)?;
+    fs::File::open(&dir)?.sync_all()?;
+    for entry in existing.iter().filter(|p| **p != path) {
+        // Replace only earlier AppVault-owned entries, after the new one is durable.
+        remove_owned(entry)?;
+    }
+    refresh(&dir);
+    Ok(path)
+}

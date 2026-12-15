@@ -6,7 +6,7 @@ pub use branding::icon_data;
 use crate::{
     config::Config,
     model::{AppRecord, AssetChoice, SourceKind, UpdateSource, UpdateState},
-    tasks::{Backend, Command, Event},
+    tasks::{Backend, Command, Event, SelfTask},
     updater::Progress,
 };
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
@@ -169,6 +169,10 @@ pub struct AppVault {
     toast: Option<(String, bool, Instant)>,
     notifications: Vec<(String, bool)>,
     show_notifications: bool,
+    self_status: crate::self_manage::Status,
+    self_busy: bool,
+    self_dialog: Option<SelfTask>,
+    self_prompt_seen: bool,
 }
 impl AppVault {
     pub fn new(cc: &eframe::CreationContext<'_>, config: Config) -> anyhow::Result<Self> {
@@ -196,6 +200,13 @@ impl AppVault {
             toast: None,
             notifications: vec![],
             show_notifications: false,
+            self_status: crate::self_manage::Status {
+                runtime_image: crate::self_manage::runtime_image(),
+                ..Default::default()
+            },
+            self_busy: false,
+            self_dialog: None,
+            self_prompt_seen: false,
         };
         this.theme(&cc.egui_ctx);
         #[cfg(feature = "ui-smoke")]
@@ -222,6 +233,18 @@ impl AppVault {
     fn events(&mut self, ctx: &egui::Context) {
         while let Ok(e) = self.backend.rx.try_recv() {
             match e {
+                Event::SelfBusy(busy) => self.self_busy = busy,
+                Event::SelfStatus(status) => {
+                    if !self.self_prompt_seen
+                        && !self.config.self_install_prompt_dismissed
+                        && status.runtime_image.is_some()
+                        && status.installed.is_none()
+                    {
+                        self.self_dialog = Some(SelfTask::Install);
+                    }
+                    self.self_prompt_seen = true;
+                    self.self_status = *status;
+                }
                 Event::Snapshot(apps) => {
                     for a in &apps {
                         if self
@@ -350,6 +373,21 @@ impl AppVault {
                             .weak(),
                     )
                     .on_hover_text(self.config.directory.display().to_string());
+                    if self
+                        .self_status
+                        .installed
+                        .as_ref()
+                        .is_some_and(|a| a.update_state == UpdateState::Available)
+                        && theme::action(
+                            ui,
+                            "Update AppVault",
+                            ButtonKind::Primary,
+                            !self.self_busy,
+                        )
+                        .clicked()
+                    {
+                        self.self_dialog = Some(SelfTask::Update);
+                    }
                 });
             });
     }
@@ -986,12 +1024,167 @@ impl AppVault {
     fn edit_source(&mut self, app: &AppRecord) {
         self.source = Some(SourceEditor::for_app(app));
     }
+    fn self_settings(&mut self, ui: &mut egui::Ui) {
+        section(ui, "AppVault installation & updates");
+        ui.label(format!("Running version: {}", env!("CARGO_PKG_VERSION")));
+        if let Some(app) = &self.self_status.installed {
+            ui.label(format!("Installed AppImage: {}", app.path.display()));
+            ui.label(format!(
+                "Installed version: {}",
+                app.metadata.version.as_deref().unwrap_or("Unknown")
+            ));
+            ui.label(if app.checked_at.is_some() {
+                app.update_state.label()
+            } else {
+                "AppVault updates have not been checked yet"
+            });
+            if let Some(release) = &app.release {
+                ui.label(format!("Latest version: {}", release.version));
+            }
+            if let Some(entry) = app.desktop_entries.first() {
+                ui.label(format!("Desktop entry: {}", entry.display()));
+            } else {
+                ui.label("Desktop entry is missing. Use Install / repair launcher.");
+            }
+            if let Some(error) = &app.error {
+                ui.label(RichText::new(error).color(Color32::from_rgb(223, 106, 102)));
+            }
+            ui.horizontal_wrapped(|ui| {
+                if theme::action(
+                    ui,
+                    "Check AppVault updates",
+                    ButtonKind::Secondary,
+                    !self.self_busy,
+                )
+                .clicked()
+                {
+                    self.backend.send(Command::SelfManage(SelfTask::Check));
+                }
+                if theme::action(
+                    ui,
+                    "Update AppVault",
+                    ButtonKind::Primary,
+                    !self.self_busy
+                        && matches!(
+                            app.update_state,
+                            UpdateState::Available | UpdateState::UnknownVersion
+                        ),
+                )
+                .clicked()
+                {
+                    self.self_dialog = Some(SelfTask::Update);
+                }
+                if theme::action(
+                    ui,
+                    "Roll back AppVault…",
+                    ButtonKind::Quiet,
+                    !self.self_busy && self.self_status.can_rollback,
+                )
+                .clicked()
+                {
+                    self.self_dialog = Some(SelfTask::Rollback);
+                }
+            });
+        } else if self.self_status.runtime_image.is_some() {
+            ui.label("Install AppVault's own AppImage in your Applications folder and add it to your application menu.");
+        } else {
+            ui.label("This is a native binary. AppImage installation and self-updates are available when running the AppImage release.");
+        }
+        if self.self_status.runtime_image.is_some()
+            && theme::action(
+                ui,
+                "Install / repair launcher…",
+                ButtonKind::Secondary,
+                !self.self_busy,
+            )
+            .clicked()
+        {
+            self.self_dialog = Some(SelfTask::Install);
+        }
+        ui.label(RichText::new("AppVault uses its built-in official release source. No URL or file rule is needed.").small().weak());
+        if ui.link("AppVault releases").clicked() {
+            self.backend
+                .send(Command::OpenUrl(crate::self_manage::RELEASES.into()));
+        }
+        if self.self_busy {
+            ui.spinner();
+        }
+        if let Some(progress) = self.progress.get(crate::self_manage::ID) {
+            let fraction = progress
+                .total
+                .filter(|n| *n > 0)
+                .map_or(0., |n| progress.downloaded as f32 / n as f32);
+            ui.add(
+                egui::ProgressBar::new(fraction)
+                    .animate(self.config.animations)
+                    .text(&progress.phase),
+            );
+            ui.label(format!(
+                "{} downloaded · {}/s",
+                size_label(progress.downloaded),
+                size_label(progress.bytes_per_second as u64)
+            ));
+            if ui.button("Cancel AppVault download").clicked() {
+                self.backend
+                    .send(Command::Cancel(crate::self_manage::ID.into()));
+            }
+        }
+        if self.self_status.restart_required {
+            ui.label(RichText::new("The installed version changed. Close AppVault and reopen it from the application menu to use that version.").color(theme::Palette::of(ui).accent));
+            if theme::action(ui, "Close AppVault", ButtonKind::Secondary, !self.self_busy).clicked()
+            {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+    fn self_install_dialog(&mut self, ctx: &egui::Context) {
+        let Some(task) = self.self_dialog else {
+            return;
+        };
+        let (title, action) = match task {
+            SelfTask::Install => ("Install AppVault?", "Install AppVault"),
+            SelfTask::Update => ("Update AppVault?", "Download and update"),
+            SelfTask::Rollback => ("Roll back AppVault?", "Restore previous AppVault"),
+            _ => return,
+        };
+        let mut open = true;
+        let mut confirmed = false;
+        let mut dismissed = false;
+        egui::Window::new(title).id(egui::Id::new("self-management-confirmation")).open(&mut open).collapsible(false).resizable(false).default_width(460.).show(ctx,|ui| {
+            match task {
+                SelfTask::Install => {
+                    ui.label(format!("Move AppVault's AppImage to {} and add its launcher with the AppVault icon.",self.config.directory.display()));
+                    ui.label("AppVault will keep using this installed path for future updates. If it is already in this folder, it stays where it is.");
+                    ui.label("The original is removed only after the installed file and launcher are ready. Launchers owned by another manager are left unchanged.");
+                }
+                SelfTask::Update => { ui.label("Download the newest compatible AppVault release from its built-in official source, verify it, keep a backup, and replace the installed AppImage at the same path."); ui.label("This window keeps running its current version. Close it and reopen AppVault from your application menu when the download finishes."); }
+                SelfTask::Rollback => { ui.label("Restore AppVault's most recent backup at the same path. The current installed version is backed up too. Close and reopen AppVault afterwards."); }
+                _ => {}
+            }
+            ui.add_space(12.);
+            ui.horizontal(|ui| {
+                confirmed=theme::action(ui,action,ButtonKind::Primary,!self.self_busy).clicked();
+                dismissed=ui.button("Cancel").clicked();
+            });
+        });
+        if confirmed {
+            self.self_busy = true;
+            self.backend.send(Command::SelfManage(task));
+            self.self_dialog = None;
+        } else if !open || dismissed {
+            self.self_dialog = None;
+            if task == SelfTask::Install {
+                self.backend.send(Command::DismissSelfInstall);
+            }
+        }
+    }
     fn settings(&mut self, ui: &mut egui::Ui) {
         ui.heading("Settings");
         ui.label(RichText::new("Make AppVault feel at home.").weak());
         ui.add_space(20.);
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.set_max_width(700.);
+            self.self_settings(ui);
             section(ui, "Discovery & integration");
             ui.label("AppImage folder");
             ui.add_sized(
@@ -1092,6 +1285,7 @@ impl AppVault {
         });
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
+        self.self_install_dialog(ctx);
         if let Some(mut source) = self.source.take() {
             let mut open = true;
             let mut close = false;
@@ -1117,13 +1311,12 @@ impl AppVault {
                     if source.kind==SourceKind::Direct {
                         ui.label(RichText::new("Paste an AppImage download link, or a GitHub repository / Releases link to follow future versions automatically.").small().weak());
                     }
-                    if matches!(source.kind,SourceKind::GitHub|SourceKind::GitLab|SourceKind::AppStream) {
-                        if !source.choices.is_empty() {
-                            ui.label("Choose the release file to follow");
-                            ui.label(RichText::new("These variants could not be distinguished automatically. Select one file; AppVault remembers the choice for future releases. No pattern is needed.").small().weak());
-                            for choice in &source.choices {
-                                ui.radio_value(&mut source.pattern, choice.pattern.clone(), &choice.name);
-                            }
+                    if matches!(source.kind,SourceKind::GitHub|SourceKind::GitLab|SourceKind::AppStream)
+                        && !source.choices.is_empty() {
+                        ui.label("Choose the release file to follow");
+                        ui.label(RichText::new("These variants could not be distinguished automatically. Select one file; AppVault remembers the choice for future releases. No pattern is needed.").small().weak());
+                        for choice in &source.choices {
+                            ui.radio_value(&mut source.pattern, choice.pattern.clone(), &choice.name);
                         }
                     }
                     if matches!(source.kind,SourceKind::Direct|SourceKind::Zsync) {

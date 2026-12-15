@@ -15,6 +15,10 @@ chmod +x dist/AppVault-0.1.0-x86_64.AppImage
 
 AppVault starts with `~/Applications`. Settings accept another absolute directory (including `~/` shorthand). Automatic discovery, directory monitoring, desktop integration, and checks of confirmed sources are enabled initially. **Automatic installation of updates is disabled.** A missing application directory is created when automatic discovery is enabled.
 
+On the first normal launch of the AppImage, **Install AppVault?** offers to move AppVault itself into the selected Applications folder and add its application-menu entry and icon. Accepting installs it as `AppVault.AppImage`; a file already in that folder keeps its existing filename. The move prepares and validates a file in the destination first, writes the launcher and installation record, and only then removes the original download. This also works across filesystems. Conflicting files and launchers belonging to other managers are never overwritten. Cancelling keeps portable use available; **Settings → AppVault installation & updates → Install / repair launcher** brings the offer back.
+
+AppVault has a built-in update source pointing to this repository's GitHub Releases. Its own update checks use the configured check interval without requiring a URL or file pattern. Use **Check AppVault updates** and **Update AppVault** in Settings, or the sidebar update button when a release is available. Each self-update requires confirmation and a published checksum or signature, preserves the installed filename and location, and keeps rollback backups. The current window continues using its mounted version; close it and reopen AppVault from the application menu after updating. **Roll back AppVault** restores its most recent backup. Self-updates have a dedicated registration and are excluded from the ordinary application list and Update All. Native binaries do not offer the first-launch AppImage installer.
+
 Only immediate regular files and links to regular files with a case-insensitive `.AppImage` extension are candidates. Directories, including `appman/` and `descify/`, are never traversed. The ELF/AppImage signatures and filesystem structure are checked; an extension alone is insufficient. Discovery never moves, renames, executes, or changes the permissions of an image. The first launch of a non-executable image asks before adding the owner execute bit.
 
 The window supports native Wayland and X11, system/dark/light themes, grid/list layouts, search, sorting, application details, source configuration, and individual or bulk updates. Set `WINIT_UNIX_BACKEND=x11` if you explicitly want the X11 backend. No background daemon is installed: discovery and scheduled checks run while AppVault is open.
@@ -117,6 +121,8 @@ Files use the XDG conventions:
 | `$XDG_DATA_HOME/appvault/locks/` | Per-application operation locks |
 | `$XDG_CACHE_HOME/appvault/icons/` | Rasterized icon cache |
 | `$XDG_DATA_HOME/applications/` | Generated desktop entries |
+| `$XDG_DATA_HOME/appvault/self-installation.json` | Registered AppVault AppImage path, content hash and self-update state |
+| `$XDG_DATA_HOME/appvault/self-update-pending.json` | Verified replacement identity for recovery after an interrupted self-update |
 | `$XDG_DATA_HOME/icons/hicolor/192x192/apps/` | Installed launcher icons |
 
 State uses small, atomically replaced JSON documents rather than a database runtime. Malformed state/settings are reported and retained instead of silently overwritten. Unchanged AppImages reuse cached metadata; a rescan refreshes desktop-entry associations without unpacking their payloads again. Settings → Clear metadata and icon cache forces fresh inspection. Settings include scan/monitor preferences, check frequency, release channel, backups, appearance, download concurrency, and optional automatic installation.
@@ -131,6 +137,7 @@ State uses small, atomically replaced JSON documents rather than a database runt
 | `desktop` | XDG entry indexing, executable matching, sanitized integration and ownership tracking |
 | `providers` | Extensible `UpdateProvider` trait; GitHub, GitLab, zsync, AppStream and manual/direct resolution |
 | `updater` | HTTPS streaming, integrity checks, cancellation, locks, backups, atomic replacement and rollback |
+| `self_manage` | First-launch AppImage installation, stable AppVault launcher, built-in release source and self-update registration |
 | `storage`, `config` | Versioned atomic persistence, XDG paths and validated preferences |
 | `launcher` | Direct process spawning and desktop folder/URL opening without shell evaluation |
 | `tasks` | Single state coordinator, worker runtime, bounded checks/downloads, progress and notifications |
@@ -143,6 +150,8 @@ The management modules do not depend on the graphical interface. Network operati
 Dependencies were checked against their current registry metadata and upstream documentation during implementation. `eframe 0.38` supports the installed compiler; `backhand 0.25.5` was selected over writing a custom SquashFS decoder and the newer `rust-fs-squashfs` project. The former has established read/write APIs, selectable compressors, and gives the packaging tool the same filesystem implementation used for inspection. `object`, `quick-xml`, `resvg`, `notify`, `reqwest`, and `tokio` provide maintained focused components.
 
 ## Tests and packaging
+
+Pushing a new `v<version>` tag runs CI and publishes the AppImage, standard Linux binary, and `SHA256SUMS` to GitHub Releases after validation. The tag must match the version in `Cargo.toml`. Packaging stamps this version into the embedded desktop and AppStream metadata, and prerelease tags are published as prereleases. The workflow refuses to overwrite an existing release. These published release assets are what the built-in AppVault updater checks; a CI artifact alone is not a release. No release is published merely by editing the workflow or running formatting checks.
 
 ```sh
 cargo fmt --all -- --check
