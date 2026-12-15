@@ -68,7 +68,7 @@ class PublishingTests(unittest.TestCase):
 
     def test_new_release_automatically_tags_the_built_commit(self):
         self.assets()
-        command = self.run_publisher([None, None, []])
+        command = self.run_publisher([None, None, [], None])
         args = command.call_args.args[0]
         self.assertEqual(args[:4], ["gh", "release", "create", "v0.1.0"])
         self.assertEqual(args[args.index("--target") + 1], SHA)
@@ -77,7 +77,7 @@ class PublishingTests(unittest.TestCase):
 
     def test_prerelease_package_is_marked_as_prerelease(self):
         self.assets("0.2.0-beta.1")
-        command = self.run_publisher([None, None, []], "0.2.0-beta.1")
+        command = self.run_publisher([None, None, [], None], "0.2.0-beta.1")
         self.assertIn("--prerelease", command.call_args.args[0])
 
     def test_mismatched_tag_never_publishes_or_moves_the_tag(self):
@@ -93,6 +93,14 @@ class PublishingTests(unittest.TestCase):
                      {"object": {"type": "commit", "sha": SHA}}, None, []]
         with patch.object(publisher, "gh_json", side_effect=responses):
             self.assertIsNone(publisher.release_state(REPO, "v0.1.0", SHA))
+
+    def test_existing_tag_does_not_request_creation_at_an_older_commit(self):
+        self.assets()
+        reference = {"object": {"type": "commit", "sha": SHA}}
+        command = self.run_publisher([reference, None, [], reference])
+        args = command.call_args.args[0]
+        self.assertIn("--verify-tag", args)
+        self.assertNotIn("--target", args)
 
     def test_same_commit_can_finish_an_interrupted_draft(self):
         self.assets()

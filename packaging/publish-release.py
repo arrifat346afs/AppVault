@@ -39,7 +39,7 @@ def gh_json(endpoint):
     raise RuntimeError(result.stderr.strip() or "GitHub API request failed")
 
 
-def release_state(repo, tag, commit):
+def tag_commit(repo, tag):
     reference = gh_json(f"repos/{repo}/git/ref/tags/{tag}")
     target = reference["object"] if reference else None
     for _ in range(8):
@@ -48,7 +48,14 @@ def release_state(repo, tag, commit):
         if target["type"] != "tag":
             raise RuntimeError(f"{tag} does not point to a commit")
         target = gh_json(f"repos/{repo}/git/tags/{target['sha']}")["object"]
-    if target and (target["type"] != "commit" or target["sha"] != commit):
+    if target and target["type"] != "commit":
+        raise RuntimeError(f"{tag} does not resolve to a commit")
+    return target["sha"] if target else None
+
+
+def release_state(repo, tag, commit):
+    target = tag_commit(repo, tag)
+    if target and target != commit:
         raise RuntimeError(
             f"{tag} already points to another commit. Bump the package version in "
             "Cargo.toml and Cargo.lock before publishing new changes; existing tags are never moved."
@@ -151,8 +158,15 @@ def main():
             subprocess.run(base + ["edit", tag, "--repo", args.repo, "--draft=false",
                                    f"--prerelease={str(prerelease).lower()}"], check=True)
     else:
-        command = base + ["create", tag, *assets, "--repo", args.repo, "--target", args.commit,
+        target = tag_commit(args.repo, tag)
+        if target and target != args.commit:
+            raise RuntimeError("Release tag changed before publication; refusing to publish")
+        command = base + ["create", tag, *assets, "--repo", args.repo,
                           "--title", f"AppVault {tag}", "--generate-notes"]
+        if target:
+            command.append("--verify-tag")
+        else:
+            command.extend(["--target", args.commit])
         if prerelease:
             command.append("--prerelease")
         subprocess.run(command, check=True)
