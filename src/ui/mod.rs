@@ -1150,7 +1150,7 @@ impl AppVault {
         let mut open = true;
         let mut confirmed = false;
         let mut dismissed = false;
-        egui::Window::new(title).id(egui::Id::new("self-management-confirmation")).open(&mut open).collapsible(false).resizable(false).default_width(460.).show(ctx,|ui| {
+        egui::Window::new(title).id(egui::Id::unique("self-management-confirmation")).open(&mut open).collapsible(false).resizable(false).default_width(460.).show(ctx,|ui| {
             match task {
                 SelfTask::Install => {
                     ui.label(format!("Move AppVault's AppImage to {} and add its launcher with the AppVault icon.",self.config.directory.display()));
