@@ -1,12 +1,26 @@
-name: Linux
-on: [push, pull_request, workflow_dispatch]
+name: Build and release
+on:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
     runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.release_metadata.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - name: Test release publishing rules
+        run: python3 -m unittest discover -s tests -p test_publish_release.py
+      - name: Check release version
+        id: release_metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          version=$(python3 packaging/publish-release.py --print-version)
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          python3 packaging/publish-release.py --repo "$GITHUB_REPOSITORY" --version "$version" --commit "$GITHUB_SHA" --check
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -27,13 +41,17 @@ jobs:
         with:
           name: AppVault-linux-x86_64
           path: dist/
+          if-no-files-found: error
   release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+    concurrency:
+      group: appvault-release-publishing
+      cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: AppVault-linux-x86_64
@@ -41,8 +59,7 @@ jobs:
       - name: Publish versioned release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
         shell: bash
         run: |
-          options=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "AppVault $GITHUB_REF_NAME" --generate-notes)
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then options+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" dist/* "${options[@]}"
+          python3 packaging/publish-release.py --repo "$GITHUB_REPOSITORY" --version "$RELEASE_VERSION" --commit "$GITHUB_SHA" --artifacts dist

@@ -151,7 +151,11 @@ Dependencies were checked against their current registry metadata and upstream d
 
 ## Tests and packaging
 
-Pushing a new `v<version>` tag runs CI and publishes the AppImage, standard Linux binary, and `SHA256SUMS` to GitHub Releases after validation. The tag must match the version in `Cargo.toml`. Packaging stamps this version into the embedded desktop and AppStream metadata, and prerelease tags are published as prereleases. The workflow refuses to overwrite an existing release. These published release assets are what the built-in AppVault updater checks; a CI artifact alone is not a release. No release is published merely by editing the workflow or running formatting checks.
+GitHub builds and publishes AppVault **only when manually triggered**. Open **Actions → Build and release → Run workflow**, select the branch, and run it. Pushes, pull requests, and new tags do not start builds. After formatting, Clippy, tests, packaging, and package verification succeed, the release job publishes the AppImage, standard Linux binary, and `SHA256SUMS` to GitHub Releases. No separate tag push or release-creation step is needed.
+
+If a previous successful build only uploaded an Actions artifact, use **Actions → Publish existing build → Run workflow** with that build's numeric run ID. This publishes the saved AppImage, binary, and checksums without compiling again. It verifies the run's success, repository, source commit, package version, and artifact checksums; pull-request and fork artifacts are rejected.
+
+The release version comes from `Cargo.toml`, with the matching package version in `Cargo.lock`. For a new release, bump both package-version entries before running the workflow. Publishing creates `v<version>` at the exact source commit that was built; an existing tag pointing to another commit fails the version check before building. Rerunning the same commit can complete an interrupted upload, and published immutable releases are left intact. Packaging stamps the version into desktop and AppStream metadata, and prerelease versions are published as prereleases. The built-in AppVault updater checks these published releases; a CI artifact alone is not a release. Editing the workflow or running local formatting checks does not publish anything.
 
 ```sh
 cargo fmt --all -- --check

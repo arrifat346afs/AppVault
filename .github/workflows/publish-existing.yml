@@ -1,0 +1,42 @@
+name: Publish existing build
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful build run ID (publishes saved artifacts without building again)
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: appvault-release-publishing
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test publishing rules
+        run: python3 -m unittest discover -s tests -p test_publish_release.py
+      - name: Verify the existing build and its version
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_RUN_ID: ${{ inputs.run_id }}
+        run: python3 packaging/publish-release.py --repo "$GITHUB_REPOSITORY" --prepare-run "$ARTIFACT_RUN_ID"
+      - uses: actions/download-artifact@v4
+        with:
+          name: AppVault-linux-x86_64
+          path: dist
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.source.outputs.run_id }}
+      - name: Publish the verified artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.source.outputs.version }}
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+        run: python3 packaging/publish-release.py --repo "$GITHUB_REPOSITORY" --version "$RELEASE_VERSION" --commit "$SOURCE_COMMIT" --artifacts dist
