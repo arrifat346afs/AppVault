@@ -21,6 +21,7 @@ impl AppVault {
         let mut close = false;
         egui::Window::new("Add from GitHub")
             .id(egui::Id::unique("github-install-dialog"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)

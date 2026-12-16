@@ -1179,7 +1179,7 @@ impl AppVault {
         let mut open = true;
         let mut confirmed = false;
         let mut dismissed = false;
-        egui::Window::new(title).id(egui::Id::unique("self-management-confirmation")).open(&mut open).collapsible(false).resizable(false).default_width(460.).show(ctx,|ui| {
+        egui::Window::new(title).id(egui::Id::unique("self-management-confirmation")).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).open(&mut open).collapsible(false).resizable(false).default_width(460.).show(ctx,|ui| {
             match task {
                 SelfTask::Install => {
                     ui.label(format!("Move AppVault's AppImage to {} and add its launcher with the AppVault icon.",self.config.directory.display()));
@@ -1320,6 +1320,7 @@ impl AppVault {
             let mut open = true;
             let mut close = false;
             egui::Window::new(format!("Update source · {}", source.name))
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .open(&mut open).collapsible(false).resizable(false).vscroll(true).default_width(500.).default_height(560.)
                 .show(ctx, |ui| {
                     ui.label("Enter an official AppImage download URL or choose a release provider.");
@@ -1399,7 +1400,7 @@ impl AppVault {
                 Confirm::Executable(_) => "Make executable and launch?",
                 Confirm::Download(_) => "Download and replace application?",
             };
-            egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).default_width(420.).show(ctx,|ui| {
+            egui::Window::new(title).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).open(&mut open).collapsible(false).resizable(false).default_width(420.).show(ctx,|ui| {
                 let app = match &confirm {
                     Confirm::Remove(a, _) | Confirm::Rollback(a) | Confirm::Executable(a) | Confirm::Download(a) => a,
                 };
@@ -1447,6 +1448,7 @@ impl AppVault {
         }
         if self.show_notifications {
             egui::Window::new("Activity")
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .open(&mut self.show_notifications)
                 .default_width(550.)
                 .show(ctx, |ui| {
