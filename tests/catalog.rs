@@ -35,7 +35,7 @@ fn parses_real_catalog_shapes_without_inventing_sources_or_executing_html() {
     assert!(!editor.source.as_ref().unwrap().verified);
     assert_eq!(
         editor.icon.as_deref(),
-        Some("https://appimage.github.io/Example_App/icons/icon.png")
+        Some("https://appimage.github.io/database/Example_App/icons/icon.png")
     );
     assert_eq!(catalog.matching("pictures", "Graphics").len(), 1);
     assert_eq!(catalog.matching("example publisher", "").len(), 1);
@@ -81,6 +81,48 @@ fn parses_real_catalog_shapes_without_inventing_sources_or_executing_html() {
         .unwrap();
     assert_eq!(gitlab.kind, SourceKind::GitLab);
     assert_eq!(gitlab.url, "https://gitlab.com/publisher/project");
+}
+
+#[test]
+fn resolves_feed_icons_from_the_database_and_repairs_old_absolute_urls() {
+    let relative = "007-NightFire-Remastered/icons/256x256/nightfire-launcher.png";
+    let expected = format!("https://appimage.github.io/database/{relative}");
+    for value in [
+        relative.to_owned(),
+        format!("/{relative}"),
+        format!("database/{relative}"),
+        format!("https://appimage.github.io/{relative}"),
+        expected.clone(),
+    ] {
+        assert_eq!(catalog::icon_url(&value).unwrap(), expected);
+    }
+}
+
+#[test]
+fn existing_catalog_caches_get_correct_icon_urls_without_a_network_refresh() {
+    let catalog = catalog::parse(&feed(), 123).unwrap();
+    let mut legacy = serde_json::to_value(catalog).unwrap();
+    let editor = legacy["entries"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["name"] == "Example App")
+        .unwrap();
+    editor["icon"] = serde_json::json!("https://appimage.github.io/Example_App/icons/icon.png");
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("catalog.json");
+    storage::atomic_json(&path, &legacy).unwrap();
+    let restored = catalog::read_cache(&path).unwrap().unwrap();
+    let editor = restored
+        .entries
+        .iter()
+        .find(|entry| entry.name == "Example App")
+        .unwrap();
+    assert_eq!(
+        editor.icon.as_deref(),
+        Some("https://appimage.github.io/database/Example_App/icons/icon.png")
+    );
+    assert_eq!(restored.fetched_at, 123);
 }
 
 #[test]

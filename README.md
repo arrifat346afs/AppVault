@@ -88,6 +88,8 @@ The catalog provides publisher links rather than hosting the downloads. Automati
 
 Catalog access starts when you first open the Store. Cached results are displayed immediately, refreshed after 24 hours or with **Refresh**, and retained if the network is unavailable. Search and category filtering work on the cached data. Only visible cards request icons; icon requests are bounded to four concurrent downloads with eight pending UI requests and 128 resident textures. Catalog JSON is limited to 16 MiB and icons to 8 MiB before bounded rasterization. **Settings → Clear metadata and icon cache** clears Store caches too.
 
+Store icons use the catalog's `/database/` asset directory. Older cached icon URLs are repaired automatically, without clearing your catalog. Temporary icon failures retry after 30 seconds and then two minutes; **Refresh** resets the retry limit. A loaded icon remains visible even if its disk cache cannot be written.
+
 ## Install an application from GitHub
 
 1. Select **Add from GitHub** above the library and paste the application's official repository URL, such as `https://github.com/owner/repository`.

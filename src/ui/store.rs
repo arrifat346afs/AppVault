@@ -15,6 +15,11 @@ pub(super) struct Store {
     icons: HashMap<String, (egui::TextureHandle, u64)>,
     requested: HashSet<String>,
     pending: HashSet<String>,
+    failures: HashMap<String, IconFailure>,
+}
+struct IconFailure {
+    attempts: u8,
+    retry_at: Instant,
 }
 impl Store {
     pub(super) fn set_catalog(&mut self, catalog: crate::catalog::Catalog, apps: &[AppRecord]) {
@@ -28,6 +33,7 @@ impl Store {
         self.installed = catalog.installed_ids(apps);
         self.catalog = Some(Arc::new(catalog));
         self.icons.clear();
+        self.failures.clear();
         // Keep in-flight requests tracked so refresh cannot exceed the queue bound.
         self.requested = self.pending.clone();
     }
@@ -44,6 +50,7 @@ impl Store {
     ) {
         self.pending.remove(&id);
         if let Ok((bytes, size)) = result {
+            self.failures.remove(&id);
             if self.icons.len() >= 128
                 && let Some(oldest) = self
                     .icons
@@ -60,6 +67,23 @@ impl Store {
                 egui::TextureOptions::LINEAR,
             );
             self.icons.insert(id, (texture, ctx.cumulative_frame_nr()));
+        } else {
+            self.requested.remove(&id);
+            let attempts = self
+                .failures
+                .get(&id)
+                .map_or(1, |failure| failure.attempts.saturating_add(1));
+            let delay = Duration::from_secs(if attempts == 1 { 30 } else { 120 });
+            self.failures.insert(
+                id,
+                IconFailure {
+                    attempts,
+                    retry_at: Instant::now() + delay,
+                },
+            );
+            if attempts < 3 {
+                ctx.request_repaint_after(delay);
+            }
         }
     }
 }
@@ -249,6 +273,16 @@ impl AppVault {
             return;
         }
         if let Some(url) = &entry.icon
+            && self.store.failures.get(&entry.id).is_none_or(|failure| {
+                if failure.attempts >= 3 {
+                    return false;
+                }
+                let remaining = failure.retry_at.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    ui.ctx().request_repaint_after(remaining);
+                }
+                remaining.is_zero()
+            })
             && self.store.pending.len() < 8
             && self.store.requested.insert(entry.id.clone())
         {
@@ -256,7 +290,12 @@ impl AppVault {
             self.backend
                 .send(Command::CatalogIcon(entry.id.clone(), url.clone()));
         }
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.), egui::Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(48.), egui::Sense::hover());
+        if self.store.failures.contains_key(&entry.id) {
+            response.on_hover_text("The app icon could not be loaded. Refresh the Store to retry.");
+        } else if self.store.pending.contains(&entry.id) {
+            response.on_hover_text("Loading the app icon…");
+        }
         let palette = theme::Palette::of(ui);
         ui.painter().rect_filled(rect, 10, palette.control);
         ui.painter().text(

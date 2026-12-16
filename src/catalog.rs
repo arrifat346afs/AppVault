@@ -11,6 +11,7 @@ use std::{
 
 pub const HOME: &str = "https://appimage.github.io/";
 pub const FEED: &str = "https://appimage.github.io/feed.json";
+const ICON_BASE: &str = "https://appimage.github.io/database/";
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_AGE: u64 = 24 * 3600;
 
@@ -49,6 +50,8 @@ impl Catalog {
     fn reindex(&mut self) {
         self.source_index.clear();
         for (index, entry) in self.entries.iter_mut().enumerate() {
+            // Repair catalog caches created before relative icons used /database/.
+            entry.icon = entry.icon.as_deref().and_then(|url| icon_url(url).ok());
             entry.search = format!(
                 "{} {} {} {}",
                 entry.name,
@@ -210,12 +213,21 @@ fn install_source(item: &serde_json::Value) -> Option<UpdateSource> {
 pub fn icon_url(value: &str) -> Result<String> {
     ensure!(value.len() <= 2048, "Catalog icon URL is too long");
     let base = url::Url::parse(HOME)?;
-    let url = base.join(value)?;
+    let mut url = if value.starts_with("database/") {
+        base.join(value)?
+    } else {
+        url::Url::parse(ICON_BASE)?.join(value)?
+    };
     crate::providers::https(url.as_str())?;
     ensure!(
         url.origin() == base.origin(),
         "Catalog icon must be hosted by the catalog"
     );
+    // Old cached absolute URLs pointed at /App/icons/... instead of
+    // /database/App/icons/.... Keep already-correct absolute URLs unchanged.
+    if !url.path().starts_with("/database/") && url.path().contains("/icons/") {
+        url.set_path(&format!("/database{}", url.path()));
+    }
     Ok(url.to_string())
 }
 pub fn parse(data: &[u8], fetched_at: u64) -> Result<Catalog> {
@@ -361,16 +373,22 @@ pub async fn load_icon(client: &reqwest::Client, url: &str) -> Result<(Vec<u8>, 
     let data = crate::providers::bytes(client, &url, 8 * 1024 * 1024).await?;
     tokio::task::spawn_blocking(move || {
         let png = crate::metadata::icon_png(&data)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-            use std::io::Write;
-            let mut file = tempfile::NamedTempFile::new_in(parent)?;
-            file.write_all(&png)?;
-            file.persist(&path)?;
+        let icon = decode_icon(&png)?;
+        if let Err(error) = cache_icon(&path, &png) {
+            tracing::debug!(%error, "Store icon loaded but could not be cached");
         }
-        decode_icon(&png)
+        Ok(icon)
     })
     .await?
+}
+fn cache_icon(path: &Path, png: &[u8]) -> Result<()> {
+    let parent = path.parent().context("Missing icon cache directory")?;
+    fs::create_dir_all(parent)?;
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(png)?;
+    file.persist(path)?;
+    Ok(())
 }
 fn read_icon(path: &Path) -> Result<(Vec<u8>, [usize; 2])> {
     ensure!(
@@ -384,7 +402,8 @@ fn decode_icon(data: &[u8]) -> Result<(Vec<u8>, [usize; 2])> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(192);
     limits.max_image_height = Some(192);
-    limits.max_alloc = Some(192 * 192 * 4);
+    // PNG decoding also needs compressed input and filter buffers, not just RGBA.
+    limits.max_alloc = Some(4 * 1024 * 1024);
     reader.limits(limits);
     let image = reader.decode()?.to_rgba8();
     let size = [image.width() as usize, image.height() as usize];

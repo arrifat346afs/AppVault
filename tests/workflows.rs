@@ -95,7 +95,46 @@ fn sandbox_workflows() {
     self_management_workflow(&root.join("self-management"));
     dynamic_github_workflow();
     catalog_install_workflow(&root.join("catalog-install"));
+    catalog_icon_workflow();
     catalog_cache_workflow(&root.join("catalog-cache"));
+}
+
+fn catalog_icon_workflow() {
+    use appvault::catalog;
+    use image::ImageEncoder;
+    let mut pixels = vec![0u8; 192 * 192 * 4];
+    for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        pixel.copy_from_slice(&[
+            (index.wrapping_mul(31) ^ (index >> 7)) as u8,
+            (index.wrapping_mul(17) ^ (index >> 3)) as u8,
+            (index.wrapping_mul(13) ^ (index >> 5)) as u8,
+            255,
+        ]);
+    }
+    let mut png = vec![];
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&pixels, 192, 192, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    let server = tls_server("200 OK", png, None);
+    let port = url::Url::parse(&server).unwrap().port().unwrap();
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .resolve("appimage.github.io", ([127, 0, 0, 1], port).into())
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let legacy_url = "https://appimage.github.io/Icon_Test/icons/192x192/icon.png";
+        let downloaded = catalog::load_icon(&client, legacy_url).await.unwrap();
+        assert_eq!(downloaded.1, [192, 192]);
+        assert_eq!(downloaded.0.len(), 192 * 192 * 4);
+        // The one-response server is now gone; the next load must decode the disk cache.
+        let cached = catalog::load_icon(&client, legacy_url).await.unwrap();
+        assert_eq!(cached, downloaded);
+    });
 }
 
 fn catalog_cache_workflow(root: &std::path::Path) {
