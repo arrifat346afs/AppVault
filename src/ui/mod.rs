@@ -852,8 +852,8 @@ impl AppVault {
                     if theme::action(ui, "Choose file", ButtonKind::Secondary, true).clicked() {
                         self.edit_source(app);
                     }
-                } else if app.source.as_ref().is_none_or(|s| !s.verified) {
-                    if theme::action(
+                } else if app.source.as_ref().is_none_or(|s| !s.verified)
+                    && theme::action(
                         ui,
                         if app.source.is_some() {
                             "Confirm source"
@@ -864,9 +864,8 @@ impl AppVault {
                         true,
                     )
                     .clicked()
-                    {
-                        self.edit_source(app);
-                    }
+                {
+                    self.edit_source(app);
                 }
                 if !app.integrated()
                     && theme::action(ui, "Integrate", ButtonKind::Secondary, !self.scanning)
