@@ -9,6 +9,9 @@
   <url type="vcs-browser">https://github.com/arrifat346afs/AppVault</url>
   <launchable type="desktop-id">io.appvault.AppVault.desktop</launchable>
   <description><p>Discover, inspect, integrate, launch and safely update AppImages without moving them from their original locations.</p></description>
-  <releases><release version="0.1.0" date="2026-12-13"/></releases>
+  <releases>
+    <release version="0.1.2" date="2026-12-16"/>
+    <release version="0.1.0" date="2026-12-13"/>
+  </releases>
   <provides><binary>appvault</binary></provides>
 </component>
