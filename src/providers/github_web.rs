@@ -35,6 +35,30 @@ fn tag_from_url(repo: &url::Url, url: &url::Url) -> Result<String> {
     );
     Ok(tag)
 }
+/// Only an HTTP response's final URL may establish a repository transfer.
+/// Links inside HTML continue to be restricted to that exact repository/tag.
+fn repository_after_redirect(original: &url::Url, landed: &url::Url) -> Result<url::Url> {
+    https(landed.as_str())?;
+    ensure!(
+        landed.origin() == original.origin(),
+        "Release lookup redirected away from GitHub"
+    );
+    let parts: Vec<_> = landed
+        .path_segments()
+        .context("Missing repository in release response")?
+        .collect();
+    ensure!(
+        parts.len() >= 3
+            && parts[2] == "releases"
+            && (parts.len() == 3
+                || parts.len() == 4 && parts[3] == "latest"
+                || parts.len() >= 5 && parts[3] == "tag"),
+        "GitHub redirected to a page that is not a repository release page"
+    );
+    let mut canonical = landed.clone();
+    canonical.set_path(&format!("/{}/{}", parts[0], parts[1]));
+    github::repository_url(canonical.as_str())
+}
 fn first_release_link(repo: &url::Url, body: &[u8]) -> Result<url::Url> {
     let html = Html::parse_document(std::str::from_utf8(body)?);
     for link in html.select(&selector("a.Link--primary[href]")?) {
@@ -72,10 +96,7 @@ pub(super) async fn resolve(
         route(&repo, &["releases", "latest"])?
     };
     let page = document(client, page_url.as_str(), PAGE_LIMIT).await?;
-    ensure!(
-        page.url.origin() == repo.origin(),
-        "Release lookup redirected away from GitHub"
-    );
+    let repo = repository_after_redirect(&repo, &page.url)?;
     let release_url = if s.release_tag.is_none() && prerelease {
         first_release_link(&repo, &page.body)?
     } else {
@@ -221,5 +242,34 @@ mod tests {
         );
         assert!(parse_assets(&repo, "v1", page("v2").as_bytes()).is_err());
         assert!(is_prerelease(br#"<span class="Label">Pre-release</span>"#).unwrap());
+    }
+    #[test]
+    fn follows_github_transfer_responses_but_keeps_asset_identity_strict() {
+        let original = https("https://github.com/old-owner/old-name").unwrap();
+        let landed = https("https://github.com/new-owner/new-name/releases/tag/v2.0").unwrap();
+        let repo = repository_after_redirect(&original, &landed).unwrap();
+        assert_eq!(repo.as_str(), "https://github.com/new-owner/new-name");
+        assert_eq!(tag_from_url(&repo, &landed).unwrap(), "v2.0");
+        let html = br#"<ul>
+          <li><a href="/new-owner/new-name/releases/download/v2.0/App-x86_64.AppImage">Current repository</a></li>
+          <li><a href="/old-owner/old-name/releases/download/v2.0/Wrong-x86_64.AppImage">Old identity</a></li>
+          <li><a href="/unrelated/repo/releases/download/v2.0/Other-x86_64.AppImage">Unrelated repository</a></li>
+          <li><a href="/new-owner/new-name/releases/download/v3.0/Future-x86_64.AppImage">Wrong tag</a></li>
+        </ul>"#;
+        let assets = parse_assets(&repo, "v2.0", html).unwrap();
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].asset_name, "App-x86_64.AppImage");
+        let old_assets = parse_assets(&original, "v2.0", html).unwrap();
+        assert_eq!(old_assets.len(), 1);
+        assert_eq!(old_assets[0].asset_name, "Wrong-x86_64.AppImage");
+        for value in [
+            "https://evil.example/new-owner/new-name/releases/tag/v2.0",
+            "http://github.com/new-owner/new-name/releases/tag/v2.0",
+            "https://github.com/login",
+            "https://github.com/new-owner/new-name/issues/2",
+        ] {
+            let url = url::Url::parse(value).unwrap();
+            assert!(repository_after_redirect(&original, &url).is_err());
+        }
     }
 }

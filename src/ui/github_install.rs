@@ -89,6 +89,15 @@ impl AppVault {
                 if let Some(error) = &editor.error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
+                if editor.error.is_some()
+                    && let Ok(source) = editor.value()
+                    && source.kind == SourceKind::GitHub
+                {
+                    let releases = format!("{}/releases", source.url.trim_end_matches('/'));
+                    if theme::action(ui, "Open releases", ButtonKind::Secondary, !editor.busy).clicked() {
+                        self.backend.send(Command::OpenUrl(releases));
+                    }
+                }
                 if !editor.choices.is_empty() {
                     ui.label("This repository publishes several applications or variants. Choose a file:");
                     ui.add_enabled_ui(!editor.busy, |ui| {

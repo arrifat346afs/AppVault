@@ -627,7 +627,7 @@ fn dynamic_github_workflow() {
                 .nth(1)
                 .unwrap();
             server_routes.lock().unwrap().push(path.to_owned());
-            if path.starts_with("/owner/App/releases/download/") {
+            if path.starts_with("/new-owner/renamed/releases/download/") {
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     payload.len()
@@ -650,21 +650,23 @@ fn dynamic_github_workflow() {
             } else if path == "/owner/App/releases/latest" {
                 (
                     "302 Found",
-                    format!("Location: https://github.com/owner/App/releases/tag/{version}\r\n"),
+                    format!(
+                        "Location: https://github.com/new-owner/renamed/releases/tag/{version}\r\n"
+                    ),
                     String::new(),
                 )
-            } else if path.starts_with("/owner/App/releases/tag/") {
+            } else if path.starts_with("/new-owner/renamed/releases/tag/") {
                 (
                     "200 OK",
                     String::new(),
                     "<html><span class=\"Label\">Latest</span></html>".into(),
                 )
-            } else if path.starts_with("/owner/App/releases/expanded_assets/") {
+            } else if path.starts_with("/new-owner/renamed/releases/expanded_assets/") {
                 (
                     "200 OK",
                     String::new(),
                     format!(
-                        "<ul><li><a href=\"/owner/App/releases/download/{version}/App-{version}-x86_64.AppImage\">AppImage</a><span>sha256:{}</span></li></ul>",
+                        "<ul><li><a href=\"/new-owner/renamed/releases/download/{version}/App-{version}-x86_64.AppImage\">AppImage</a><span>sha256:{}</span></li></ul>",
                         server_digest
                     ),
                 )
@@ -713,6 +715,11 @@ fn dynamic_github_workflow() {
         assert_eq!(app.update_state, UpdateState::Available, "{:?}", app.error);
         let release = app.release.as_ref().unwrap();
         assert_eq!(release.version, "v2.0");
+        assert!(
+            release
+                .url
+                .starts_with("https://github.com/new-owner/renamed/releases/download/")
+        );
         assert!(release.url.ends_with("App-v2.0-x86_64.AppImage"));
         assert_eq!(release.checksum.as_deref(), Some(digest.as_str()));
         if appvault::installer::architecture().ok() == Some("x86_64") {
