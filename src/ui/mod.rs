@@ -814,21 +814,6 @@ impl AppVault {
                     {
                         self.edit_source(app);
                     }
-                } else if app.update_state != UpdateState::Available
-                    && theme::action(
-                        ui,
-                        "Download…",
-                        ButtonKind::Secondary,
-                        crate::providers::retry_ready(app, crate::updater::now()),
-                    )
-                    .on_hover_text(
-                        app.error
-                            .as_deref()
-                            .unwrap_or("Download and replace from the confirmed source"),
-                    )
-                    .clicked()
-                {
-                    self.confirm = Some(Confirm::Download(app.clone()));
                 }
                 if !app.integrated()
                     && theme::action(ui, "Integrate", ButtonKind::Secondary, !self.scanning)
@@ -1627,7 +1612,7 @@ fn version_status(app: &AppRecord) -> (&'static str, &'static str) {
     {
         (
             "Latest version unknown",
-            "The installed version is known, but this update source has not exposed a latest version. Manual download is still available.",
+            "The installed version is known, but this update source has not exposed a latest version. Use Configure update source for a manual download.",
         )
     } else {
         (
