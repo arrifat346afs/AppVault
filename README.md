@@ -90,12 +90,14 @@ The repository and selected application family are remembered for future update 
 
 For a one-time setup that keeps following new releases, enter a GitHub repository or Releases link such as `https://github.com/owner/repository`. AppVault recognizes it automatically and stores the repository, not a particular version's file URL. The same source is reused for future checks and downloads, including the public release-page fallback when the API is unavailable due to rate limiting. Leave Advanced options unchanged to use automatic file matching and follow new versions. Automatic installation is still an explicit Settings preference; no source needs to be re-entered for each update.
 
-1. Open **Unknown sources** and select **Add source** or **Edit source** on the application card or list row. The same editor is available in application details and the context menu.
+1. In **All Applications**, look for **Unknown source** on the application card or list row and select **Add source**. If a source was detected but has not been verified, select **Confirm source** instead. The same editor is available in application details and the context menu.
 2. For a download link, select **Direct HTTPS download** (the default for applications with no source), then paste the actual AppImage download URL. Redirects and endpoints such as `https://example.org/download?platform=linux` work. A product homepage is not a download link; HTML is rejected during validation.
 3. Optionally enter the offered version and SHA-256. You can instead choose GitHub, GitLab, zsync, or an AppStream feed and edit their provider fields. Existing provider settings are retained when reopening the editor.
 4. Confirm that you verified the official source. **Save source** remembers it and checks for updates. **Save and download…** also opens a confirmation showing the source and destination; **Download and replace** then downloads, validates, backs up, and replaces the existing file.
 
 When installed or offered versions are unknown, **Download…** remains available as a manual action. This does not mark an update as newer or enable automatic installation. Nothing is launched automatically after the download. Use **Configure update source** in details to change or remove a saved source later.
+
+The sidebar contains **All Applications**, **Updates Available**, and **Settings**. Applications without a desktop launcher show an **Integrate** button directly on their card or list row. Integration and source setup are handled alongside each application rather than in separate sidebar pages.
 
 ## File and desktop-entry safety
 

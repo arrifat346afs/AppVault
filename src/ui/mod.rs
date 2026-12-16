@@ -23,9 +23,6 @@ const ACCENT: Color32 = Color32::from_rgb(64, 184, 145);
 enum Page {
     All,
     Updates,
-    Integrated,
-    Unintegrated,
-    Unknown,
     Settings,
 }
 impl Page {
@@ -33,9 +30,6 @@ impl Page {
         match self {
             Self::All => "All Applications",
             Self::Updates => "Updates Available",
-            Self::Integrated => "Integrated Applications",
-            Self::Unintegrated => "Not Integrated",
-            Self::Unknown => "Unknown Update Sources",
             Self::Settings => "Settings",
         }
     }
@@ -348,31 +342,17 @@ impl AppVault {
                 ui.add_space(30.);
                 ui.label(RichText::new("LIBRARY").size(10.).weak());
                 ui.add_space(4.);
-                for p in [
-                    Page::All,
-                    Page::Updates,
-                    Page::Integrated,
-                    Page::Unintegrated,
-                    Page::Unknown,
-                ] {
+                for p in [Page::All, Page::Updates] {
                     let count = self
                         .apps
                         .iter()
                         .filter(|a| match p {
                             Page::All => true,
                             Page::Updates => a.update_state == UpdateState::Available,
-                            Page::Integrated => a.integrated(),
-                            Page::Unintegrated => !a.integrated(),
-                            Page::Unknown => a.source.as_ref().is_none_or(|s| !s.verified),
                             _ => false,
                         })
                         .count();
-                    let label = match p {
-                        Page::Integrated => "Integrated",
-                        Page::Unknown => "Unknown sources",
-                        _ => p.label(),
-                    };
-                    let r = theme::navigation(ui, label, Some(count), self.page == p);
+                    let r = theme::navigation(ui, p.label(), Some(count), self.page == p);
                     if r.clicked() {
                         self.page = p;
                     }
@@ -549,9 +529,6 @@ impl AppVault {
                     || a.path.to_string_lossy().to_lowercase().contains(&query))
                     && match self.page {
                         Page::Updates => a.update_state == UpdateState::Available,
-                        Page::Integrated => a.integrated(),
-                        Page::Unintegrated => !a.integrated(),
-                        Page::Unknown => a.source.as_ref().is_none_or(|s| !s.verified),
                         _ => true,
                     }
             })
@@ -585,10 +562,6 @@ impl AppVault {
     }
     fn library(&mut self, ui: &mut egui::Ui) {
         self.toolbar(ui);
-        if self.page == Page::Unknown {
-            ui.label("Select Add source or Edit source on an application to enter its download URL or release repository.");
-            ui.add_space(10.);
-        }
         let apps = self.filtered();
         if apps.is_empty() {
             ui.add_space(70.);
@@ -629,11 +602,17 @@ impl AppVault {
         } else {
             1
         };
+        // Keep virtualized rows tall enough when an Integrate button wraps.
+        let action_space = if apps.iter().any(|app| !app.integrated()) {
+            42.
+        } else {
+            0.
+        };
         let height = if self.config.grid {
             224. + (self.config.icon_size - 48.).max(0.)
         } else {
             100.
-        };
+        } + action_space;
         let width = (ui.available_width() - (columns - 1) as f32 * 12.) / columns as f32;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -645,7 +624,7 @@ impl AppVault {
                                 Vec2::new(width, height),
                                 egui::Layout::top_down(egui::Align::LEFT),
                                 |ui| {
-                                    self.card(ui, app, width, self.config.grid);
+                                    self.card(ui, app, width, height, self.config.grid);
                                 },
                             );
                         }
@@ -683,7 +662,7 @@ impl AppVault {
             );
         }
     }
-    fn card(&mut self, ui: &mut egui::Ui, app: &AppRecord, width: f32, grid: bool) {
+    fn card(&mut self, ui: &mut egui::Ui, app: &AppRecord, width: f32, height: f32, grid: bool) {
         let selected = self.selected.as_ref() == Some(&app.id);
         let ctx = ui.ctx().clone();
         let hover = ctx.animate_bool(
@@ -706,7 +685,7 @@ impl AppVault {
             .inner_margin(16);
         let r = frame.show(ui, |ui| {
             ui.set_width((width - 34.).max(100.));
-            ui.set_min_height(if grid { 180. } else { 62. });
+            ui.set_min_height((height - 44.).max(62.));
             if grid {
                 ui.horizontal(|ui| {
                     self.icon(ui, app, self.config.icon_size);
@@ -734,18 +713,7 @@ impl AppVault {
                     .size(12.)
                     .weak(),
                 );
-                ui.horizontal(|ui| {
-                    status(ui, app);
-                    ui.label(
-                        RichText::new(if app.integrated() {
-                            "Integrated"
-                        } else {
-                            "Not integrated"
-                        })
-                        .size(10.)
-                        .weak(),
-                    );
-                });
+                status(ui, app);
                 self.download_or_actions(ui, app);
             } else {
                 ui.horizontal(|ui| {
@@ -759,14 +727,9 @@ impl AppVault {
                         }
                         ui.label(
                             RichText::new(format!(
-                                "{}  ·  {}  ·  {}",
+                                "{}  ·  {}",
                                 app.metadata.version.as_deref().unwrap_or("Unknown version"),
                                 size_label(app.size),
-                                if app.integrated() {
-                                    "Integrated"
-                                } else {
-                                    "Not integrated"
-                                }
                             ))
                             .small()
                             .weak(),
@@ -818,7 +781,7 @@ impl AppVault {
                 .weak(),
             );
         } else {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let launch_kind = if app.update_state == UpdateState::Available {
                     ButtonKind::Secondary
                 } else {
@@ -840,7 +803,7 @@ impl AppVault {
                     if theme::action(
                         ui,
                         if app.source.is_some() {
-                            "Edit source"
+                            "Confirm source"
                         } else {
                             "Add source"
                         },
@@ -866,6 +829,13 @@ impl AppVault {
                     .clicked()
                 {
                     self.confirm = Some(Confirm::Download(app.clone()));
+                }
+                if !app.integrated()
+                    && theme::action(ui, "Integrate", ButtonKind::Secondary, !self.scanning)
+                        .on_hover_text("Add this application to your desktop application menu")
+                        .clicked()
+                {
+                    self.backend.send(Command::Integrate(app.id.clone()));
                 }
             });
         }
@@ -1615,8 +1585,8 @@ fn status(ui: &mut egui::Ui, app: &AppRecord) {
         }
     } else {
         match app.update_state {
-            UpdateState::NotConfigured => "No update source",
-            UpdateState::NeedsConfirmation => "Confirm source",
+            UpdateState::NotConfigured => "Unknown source",
+            UpdateState::NeedsConfirmation => "Source unconfirmed",
             UpdateState::UnknownVersion => version_status(app).0,
             UpdateState::Checking => "Checking…",
             UpdateState::NeedsAssetSelection => "Choose release file",
@@ -1624,13 +1594,20 @@ fn status(ui: &mut egui::Ui, app: &AppRecord) {
         }
     };
     ui.label(RichText::new(label).size(10.).color(color))
-        .on_hover_text(app.error.as_deref().unwrap_or_else(|| {
-            if app.update_state == UpdateState::UnknownVersion {
-                version_status(app).1
-            } else {
-                app.update_state.label()
-            }
-        }));
+        .on_hover_text(
+            app.error
+                .as_deref()
+                .unwrap_or_else(|| match app.update_state {
+                    UpdateState::NotConfigured => {
+                        "Add a download URL or release repository using Add source on this card."
+                    }
+                    UpdateState::NeedsConfirmation => {
+                        "Review the detected update source using Confirm source on this card."
+                    }
+                    UpdateState::UnknownVersion => version_status(app).1,
+                    _ => app.update_state.label(),
+                }),
+        );
 }
 fn version_status(app: &AppRecord) -> (&'static str, &'static str) {
     if app
