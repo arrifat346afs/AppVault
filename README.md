@@ -2,6 +2,8 @@
 
 A native Linux AppImage manager written in Rust and egui/eframe. AppVault works with the files you already have: it discovers, inspects, integrates, launches, checks for updates, downloads replacements, and keeps rollback backups. The interface contains live application records; it has no example application data or web runtime.
 
+![AppVault application library in dark mode](docs/screenshots/appvault.png)
+
 ## Run
 
 The release files are in `dist/`:
