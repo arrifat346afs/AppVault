@@ -96,6 +96,8 @@ pub struct Metadata {
     pub name: String,
     pub description: Option<String>,
     pub version: Option<String>,
+    #[serde(default)]
+    pub version_from_filename: bool,
     pub developer: Option<String>,
     pub categories: Vec<String>,
     pub mime_types: Vec<String>,

@@ -199,7 +199,7 @@ fn commit(
             .into_owned();
     }
     if app.metadata.version.is_none() && !release.version.trim().is_empty() {
-        app.metadata.version = Some(release.version.clone());
+        crate::metadata::set_release_version(&mut app.metadata, release.version.clone());
     }
     staging
         .as_file()

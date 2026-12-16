@@ -12,3 +12,4 @@ pub mod storage;
 pub mod tasks;
 pub mod ui;
 pub mod updater;
+pub mod versions;

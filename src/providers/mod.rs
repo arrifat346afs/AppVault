@@ -1,6 +1,7 @@
 //! Update providers resolve releases; they never install or execute anything.
 pub mod appstream;
 mod assets;
+mod direct;
 pub mod github;
 mod github_web;
 pub mod gitlab;
@@ -293,12 +294,17 @@ async fn resolve_inner(
                 .await?
         }
         SourceKind::Direct => {
-            let version = s.version.clone().unwrap_or_default();
             let name = url::Url::parse(&s.url)?
                 .path_segments()
                 .and_then(|mut p| p.next_back())
                 .unwrap_or("")
                 .to_string();
+            let version = s
+                .version
+                .clone()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| crate::versions::from_appimage_filename(&name))
+                .unwrap_or_default();
             // Official download endpoints can redirect and need not end in .AppImage.
             // A labelled filename is a useful early check; the downloaded ELF and
             // filesystem are always validated before replacement by the updater.
@@ -322,6 +328,7 @@ async fn resolve_inner(
     Ok(release)
 }
 pub async fn check(client: &reqwest::Client, app: &mut AppRecord, prerelease: bool) {
+    crate::metadata::fill_filename_version(&mut app.metadata, &app.path);
     let Some(source) = &app.source else {
         app.update_state = UpdateState::NotConfigured;
         return;
@@ -339,19 +346,21 @@ pub async fn check(client: &reqwest::Client, app: &mut AppRecord, prerelease: bo
     app.retry_host = None;
     app.checked_at = Some(crate::updater::now());
     match resolve_for_app(client, app, prerelease).await {
-        Ok(release) => {
+        Ok(mut release) => {
+            if source.kind == SourceKind::Direct && release.version.trim().is_empty() {
+                match direct::inspect_endpoint(client, source, &app.metadata.architecture).await {
+                    Ok(inspected) => release = inspected,
+                    Err(error) => {
+                        record_check_error(app, &error);
+                        return;
+                    }
+                }
+            }
             if source.kind == SourceKind::GitHub {
                 app.retry_after = rate_limit::retry_at("api.github.com");
                 app.retry_host = app.retry_after.map(|_| "api.github.com".into());
             }
-            app.update_state = match app.metadata.version.as_deref() {
-                None | Some("") => UpdateState::UnknownVersion,
-                Some(v) => match compare_versions(&release.version, v) {
-                    Some(std::cmp::Ordering::Greater) => UpdateState::Available,
-                    Some(_) => UpdateState::UpToDate,
-                    None => UpdateState::UnknownVersion,
-                },
-            };
+            app.update_state = version_state(app.metadata.version.as_deref(), &release.version);
             remember_asset(app, &release);
             app.asset_choices.clear();
             app.release = Some(release);
@@ -361,12 +370,24 @@ pub async fn check(client: &reqwest::Client, app: &mut AppRecord, prerelease: bo
         }
     }
 }
+pub fn version_state(installed: Option<&str>, latest: &str) -> UpdateState {
+    match installed.and_then(|v| compare_versions(latest.trim(), v.trim())) {
+        Some(std::cmp::Ordering::Greater) => UpdateState::Available,
+        Some(_) => UpdateState::UpToDate,
+        None => UpdateState::UnknownVersion,
+    }
+}
 pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     use version_compare::Cmp;
     if !a.chars().any(|c| c.is_ascii_digit()) || !b.chars().any(|c| c.is_ascii_digit()) {
         return None;
     }
-    match version_compare::compare(a.trim_start_matches('v'), b.trim_start_matches('v')).ok()? {
+    match version_compare::compare(
+        a.trim().trim_start_matches(['v', 'V']),
+        b.trim().trim_start_matches(['v', 'V']),
+    )
+    .ok()?
+    {
         Cmp::Lt => Some(std::cmp::Ordering::Less),
         Cmp::Eq => Some(std::cmp::Ordering::Equal),
         Cmp::Gt => Some(std::cmp::Ordering::Greater),

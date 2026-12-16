@@ -90,6 +90,14 @@ pub fn source() -> appvault::model::UpdateSource {
     }
 }
 pub fn tls_server(status: &str, body: Vec<u8>, declared: Option<usize>) -> String {
+    tls_headers_server(status, body, declared, "")
+}
+pub fn tls_headers_server(
+    status: &str,
+    body: Vec<u8>,
+    declared: Option<usize>,
+    headers: &str,
+) -> String {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
     let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
@@ -103,6 +111,7 @@ pub fn tls_server(status: &str, body: Vec<u8>, declared: Option<usize>) -> Strin
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let status = status.to_owned();
+    let headers = headers.to_owned();
     std::thread::spawn(move || {
         let (tcp, _) = listener.accept().unwrap();
         tcp.set_read_timeout(Some(std::time::Duration::from_secs(3)))
@@ -113,7 +122,7 @@ pub fn tls_server(status: &str, body: Vec<u8>, declared: Option<usize>) -> Strin
         let mut req = [0; 8192];
         let _ = stream.read(&mut req);
         let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
             declared.unwrap_or(body.len())
         );
         let _ = stream.write_all(head.as_bytes());

@@ -73,7 +73,20 @@ pub fn scan(config: &Config, old: &[AppRecord], icons: &Path, force: bool) -> Re
         {
             let metadata = std::panic::catch_unwind(|| crate::metadata::inspect(&path, icons, &id));
             match metadata {
-                Ok(Ok(m)) => app.metadata = m,
+                Ok(Ok(mut m)) => {
+                    if (m.version.is_none() || m.version_from_filename)
+                        && cached.is_some_and(|a| {
+                            !a.metadata.version_from_filename
+                                && a.modified_ns == modified_ns
+                                && a.inode == stat.ino()
+                                && a.size == stat.len()
+                        })
+                        && let Some(version) = cached.and_then(|a| a.metadata.version.clone())
+                    {
+                        crate::metadata::set_release_version(&mut m, version);
+                    }
+                    app.metadata = m;
+                }
                 Ok(Err(e)) => {
                     warnings.push(format!("{}: {e:#}", path.display()));
                     continue;
@@ -116,6 +129,13 @@ pub fn scan(config: &Config, old: &[AppRecord], icons: &Path, force: bool) -> Re
         app.modified_ns = modified_ns;
         app.device = stat.dev();
         app.inode = stat.ino();
+        crate::metadata::fill_filename_version(&mut app.metadata, &app.path);
+        if app.update_state == crate::model::UpdateState::UnknownVersion
+            && let Some(release) = &app.release
+        {
+            app.update_state =
+                crate::providers::version_state(app.metadata.version.as_deref(), &release.version);
+        }
         app.desktop_entries = crate::desktop::find(&index, &app.path);
         // On rename only remove entries we own; leave other managers' entries untouched.
         if !same_path && let Some(previous) = cached {

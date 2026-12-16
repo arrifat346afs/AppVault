@@ -339,15 +339,28 @@ fn coordinate(
                                         app.error = current.error.clone();
                                         app.asset_choices = current.asset_choices.clone();
                                         app.asset_hint = current.asset_hint.clone();
-                                        if app.metadata.version.is_none() {
-                                            app.metadata.version = current.metadata.version.clone();
+                                        if (app.metadata.version.is_none()
+                                            || app.metadata.version_from_filename)
+                                            && !current.metadata.version_from_filename
+                                            && let Some(version) = current.metadata.version.clone()
+                                        {
+                                            crate::metadata::set_release_version(
+                                                &mut app.metadata,
+                                                version,
+                                            );
                                         }
                                     }
                                 }
                                 if let Some(version) = known_versions.remove(&app.id) {
                                     let comparable = version.is_some();
-                                    if app.metadata.version.is_none() {
-                                        app.metadata.version = version;
+                                    if (app.metadata.version.is_none()
+                                        || app.metadata.version_from_filename)
+                                        && let Some(version) = version
+                                    {
+                                        crate::metadata::set_release_version(
+                                            &mut app.metadata,
+                                            version,
+                                        );
                                     }
                                     app.update_state = if comparable {
                                         UpdateState::UpToDate
@@ -359,6 +372,14 @@ fn coordinate(
                                 }
                                 if let Some(hint) = managed_hints.remove(&app.id) {
                                     app.asset_hint = Some(hint);
+                                }
+                                if app.update_state == UpdateState::UnknownVersion
+                                    && let Some(release) = &app.release
+                                {
+                                    app.update_state = crate::providers::version_state(
+                                        app.metadata.version.as_deref(),
+                                        &release.version,
+                                    );
                                 }
                             }
                             db.apps = result.apps;
@@ -376,6 +397,18 @@ fn coordinate(
                     if let Some(current) = db.apps.iter_mut().find(|a| {
                         a.id == app.id && a.modified_ns == app.modified_ns && a.source == app.source
                     }) {
+                        if current
+                            .metadata
+                            .version
+                            .as_deref()
+                            .is_none_or(|v| v.trim().is_empty())
+                            || current.metadata.version_from_filename
+                        {
+                            current.metadata.version = app.metadata.version;
+                            current.metadata.version_from_filename =
+                                app.metadata.version_from_filename;
+                            current.metadata.warnings = app.metadata.warnings;
+                        }
                         current.update_state = app.update_state;
                         current.release = app.release;
                         current.error = app.error;
@@ -404,7 +437,7 @@ fn coordinate(
                                     app.asset_choices.clear();
                                     let comparable = v.is_some();
                                     if let Some(v) = v {
-                                        app.metadata.version = Some(v);
+                                        crate::metadata::set_release_version(&mut app.metadata, v);
                                     }
                                     app.release = None;
                                     app.error = None;

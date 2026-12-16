@@ -1617,18 +1617,47 @@ fn status(ui: &mut egui::Ui, app: &AppRecord) {
         match app.update_state {
             UpdateState::NotConfigured => "No update source",
             UpdateState::NeedsConfirmation => "Confirm source",
-            UpdateState::UnknownVersion => "Unknown version",
+            UpdateState::UnknownVersion => version_status(app).0,
             UpdateState::Checking => "Checking…",
             UpdateState::NeedsAssetSelection => "Choose release file",
             _ => app.update_state.label(),
         }
     };
     ui.label(RichText::new(label).size(10.).color(color))
-        .on_hover_text(
-            app.error
-                .as_deref()
-                .unwrap_or_else(|| app.update_state.label()),
-        );
+        .on_hover_text(app.error.as_deref().unwrap_or_else(|| {
+            if app.update_state == UpdateState::UnknownVersion {
+                version_status(app).1
+            } else {
+                app.update_state.label()
+            }
+        }));
+}
+fn version_status(app: &AppRecord) -> (&'static str, &'static str) {
+    if app
+        .metadata
+        .version
+        .as_deref()
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        (
+            "Installed version unknown",
+            "The installed AppImage has no readable version in its metadata or filename.",
+        )
+    } else if app
+        .release
+        .as_ref()
+        .is_none_or(|r| r.version.trim().is_empty())
+    {
+        (
+            "Latest version unknown",
+            "The installed version is known, but this update source has not exposed a latest version. Manual download is still available.",
+        )
+    } else {
+        (
+            "Cannot compare versions",
+            "Installed and latest versions are available, but their version formats cannot be compared safely.",
+        )
+    }
 }
 fn logo(ui: &mut egui::Ui, texture: &egui::TextureHandle, size: f32) {
     ui.add(
@@ -1642,6 +1671,18 @@ fn logo(ui: &mut egui::Ui, texture: &egui::TextureHandle, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn version_status_distinguishes_installed_and_upstream_versions() {
+        let mut app = AppRecord::default();
+        assert_eq!(version_status(&app).0, "Installed version unknown");
+        app.metadata.version = Some("0.4.31+1".into());
+        assert_eq!(version_status(&app).0, "Latest version unknown");
+        app.release = Some(crate::model::Release {
+            version: "rolling".into(),
+            ..Default::default()
+        });
+        assert_eq!(version_status(&app).0, "Cannot compare versions");
+    }
     #[test]
     fn source_editor_starts_with_a_download_url_and_optional_version() {
         let mut editor = SourceEditor::for_app(&AppRecord::default());

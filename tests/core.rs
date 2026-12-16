@@ -63,6 +63,47 @@ fn missing_version_is_unknown_not_appstream_history() {
     assert_eq!(m.version, None);
 }
 #[test]
+fn uses_filename_versions_only_when_embedded_versions_are_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("TuxScale-2.0.3-x86_64.AppImage");
+    fixture(&path, None, 62);
+    let m = metadata::inspect(&path, tmp.path(), "tuxscale").unwrap();
+    assert_eq!(m.version.as_deref(), Some("2.0.3"));
+    assert!(m.version_from_filename);
+    assert!(m.warnings.iter().any(|s| s.contains("filename")));
+    fixture(&path, Some("3.0.0"), 62);
+    let m = metadata::inspect(&path, tmp.path(), "tuxscale").unwrap();
+    assert_eq!(m.version.as_deref(), Some("3.0.0"));
+    assert!(!m.version_from_filename);
+}
+#[test]
+fn upgrades_cached_missing_versions_and_preserves_managed_versions_on_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("TuxScale-2.0.3-x86_64.AppImage");
+    fixture(&path, None, 62);
+    let mut cached = record(&path);
+    cached.metadata.version = None; // A record saved by the previous metadata reader.
+    cached.metadata.version_from_filename = false;
+    cached.update_state = UpdateState::UnknownVersion;
+    cached.release = Some(Release {
+        version: "v2.0.3".into(),
+        ..Default::default()
+    });
+    let config = appvault::config::Config {
+        directory: tmp.path().into(),
+        auto_integrate: false,
+        ..Default::default()
+    };
+    let mut scan = scanner::scan(&config, &[cached], &tmp.path().join("cache"), false).unwrap();
+    assert_eq!(scan.apps[0].metadata.version.as_deref(), Some("2.0.3"));
+    assert_eq!(scan.apps[0].update_state, UpdateState::UpToDate);
+    // Updates retain the original filename, so it must not override a newer installed release.
+    metadata::set_release_version(&mut scan.apps[0].metadata, "3.0.0".into());
+    let scan = scanner::scan(&config, &scan.apps, &tmp.path().join("cache"), true).unwrap();
+    assert_eq!(scan.apps[0].metadata.version.as_deref(), Some("3.0.0"));
+    assert!(!scan.apps[0].metadata.version_from_filename);
+}
+#[test]
 fn scanner_is_shallow_case_insensitive_and_read_only() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("apps");
@@ -302,6 +343,14 @@ fn version_comparison_handles_dates_and_non_semver() {
     );
     assert_eq!(providers::compare_versions("rolling", "unknown"), None);
     assert_eq!(
+        providers::compare_versions("0.4.31-1", "0.4.31+1"),
+        Some(Equal)
+    );
+    assert_eq!(
+        providers::compare_versions("0.4.31-2", "0.4.31+1"),
+        Some(Greater)
+    );
+    assert_eq!(
         providers::compare_versions("1.0.0-rc1", "1.0.0"),
         Some(Less)
     );
@@ -309,9 +358,16 @@ fn version_comparison_handles_dates_and_non_semver() {
 
 #[tokio::test]
 async fn manual_download_urls_need_neither_a_filename_nor_a_version() {
-    let client = providers::client().unwrap();
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
     let s = UpdateSource {
-        url: "https://example.org/download?platform=linux".into(),
+        url: tls_server("200 OK", vec![], None)
+            .replace("Fixture-x86_64.AppImage", "download?platform=linux"),
         version: None,
         ..source()
     };
@@ -350,6 +406,62 @@ async fn manual_download_urls_need_neither_a_filename_nor_a_version() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn direct_update_checks_read_redirected_publisher_versions_without_a_download() {
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    for (filename, state, header_filename) in [
+        (
+            "LM-Studio-0.4.31-1-x64.AppImage",
+            UpdateState::UpToDate,
+            false,
+        ),
+        (
+            "LM-Studio-0.4.32-1-x64.AppImage",
+            UpdateState::Available,
+            true,
+        ),
+    ] {
+        let headers = if header_filename {
+            format!(
+                "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\n"
+            )
+        } else {
+            "Content-Type: application/octet-stream\r\n".into()
+        };
+        let mut asset = tls_headers_server("200 OK", vec![], Some(1_108_364_928), &headers);
+        if !header_filename {
+            asset = asset.replace("Fixture-x86_64.AppImage", filename);
+        }
+        let endpoint =
+            tls_headers_server("302 Found", vec![], None, &format!("Location: {asset}\r\n"));
+        let mut app = AppRecord {
+            source: Some(UpdateSource {
+                url: endpoint.clone(),
+                version: None,
+                ..source()
+            }),
+            metadata: Metadata {
+                version: Some("0.4.31+1".into()),
+                architecture: "x86_64".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        providers::check(&client, &mut app, false).await;
+        assert_eq!(app.update_state, state, "{:?}", app.error);
+        assert_eq!(app.release.as_ref().unwrap().asset_name, filename);
+        assert_eq!(app.release.as_ref().unwrap().size, Some(1_108_364_928));
+        assert_eq!(app.source.as_ref().unwrap().url, endpoint); // Keep the dynamic URL, not the resolved version.
+        assert_eq!(app.metadata.version.as_deref(), Some("0.4.31+1"));
+    }
 }
 #[test]
 fn zsync_and_appstream_have_bounded_verified_assets() {

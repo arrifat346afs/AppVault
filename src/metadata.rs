@@ -23,13 +23,43 @@ pub fn inspect(path: &Path, icon_dir: &Path, id: &str) -> Result<Metadata> {
     if info.format == 1 {
         m.warnings
             .push("Legacy Type 1: filesystem metadata extraction is unsupported".into());
+        fill_filename_version(&mut m, path);
         return Ok(m);
     }
     let result = extract(path, info.offset, icon_dir, id, &mut m);
     if let Err(e) = result {
         m.warnings.push(format!("Metadata incomplete: {e:#}"));
     }
+    fill_filename_version(&mut m, path);
     Ok(m)
+}
+
+const FILENAME_VERSION_WARNING: &str =
+    "Installed version read from the AppImage filename; no embedded version was available.";
+/// Embedded versions take precedence. A named version is a fallback, not an
+/// inference from the latest upstream release or unrelated AppStream history.
+pub fn fill_filename_version(metadata: &mut Metadata, path: &Path) {
+    if metadata.version_from_filename
+        || metadata
+            .version
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+    {
+        metadata.version = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(crate::versions::from_appimage_filename);
+        metadata.version_from_filename = metadata.version.is_some();
+        metadata.warnings.retain(|s| s != FILENAME_VERSION_WARNING);
+        if metadata.version_from_filename {
+            metadata.warnings.push(FILENAME_VERSION_WARNING.into());
+        }
+    }
+}
+pub fn set_release_version(metadata: &mut Metadata, version: String) {
+    metadata.version = Some(version);
+    metadata.version_from_filename = false;
+    metadata.warnings.retain(|s| s != FILENAME_VERSION_WARNING);
 }
 
 fn extract(path: &Path, offset: u64, icon_dir: &Path, id: &str, m: &mut Metadata) -> Result<()> {
@@ -77,7 +107,11 @@ fn extract(path: &Path, offset: u64, icon_dir: &Path, id: &str, m: &mut Metadata
             m.name = v.clone();
         }
         m.description = fields.get("Comment").cloned();
-        m.version = fields.get("X-AppImage-Version").cloned();
+        m.version = fields
+            .get("X-AppImage-Version")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
         m.categories = split_list(fields.get("Categories"));
         m.mime_types = split_list(fields.get("MimeType"));
         icon_name = fields.get("Icon").cloned();
@@ -197,8 +231,7 @@ pub fn icon_png(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Only embedded desktop versions describe the installed binary. AppStream releases
-/// are release history and must never be used to invent an installed version.
+/// AppStream releases are release history, not proof of the installed version.
 pub fn apply_appstream(data: &[u8], m: &mut Metadata) -> Result<()> {
     use quick_xml::{Reader, events::Event};
     let mut reader = Reader::from_reader(data);

@@ -68,7 +68,7 @@ install -Dm644 "Sync Package A Icon.png" "$appvault_data_dir/icons/io.appvault.A
 | GitLab Releases | Supports gitlab.com and manually configured self-hosted project URLs through the GitLab releases API and release asset links. Prerelease filtering uses common tag markers because the API does not expose GitHub's prerelease flag. |
 | Zsync | Reads bounded control headers, resolves the target URL, checks declared length and SHA-1, and downloads the complete replacement. **Differential block reuse is not implemented.** A filename version can be overridden manually. SHA-1 checks integrity; it does not establish publisher identity. |
 | AppStream | A manually configured HTTPS XML feed with release artifacts, locations, platform information and checksums. Multiple component feeds require an application asset pattern. Embedded historical release lists are never mistaken for an installed version or a live update endpoint. |
-| Direct HTTPS / manual | User supplies the official asset URL, an optional offered version, and optional SHA-256. HTTPS redirect endpoints without a filename are supported. Without comparable versions, download and replacement are explicit manual actions; automatic installation remains disabled for that application. |
+| Direct HTTPS / manual | User supplies the official asset URL, an optional offered version, and optional SHA-256. Checks can read the offered version from a versioned URL or the final download filename after an HTTPS redirect, without downloading the image. Without comparable versions, download and replacement are explicit manual actions; automatic installation remains disabled for that application. |
 
 Repository names are never guessed from display names. Automatically discovered sources start **unconfirmed**. Open application details → Configure update source, verify the repository/download endpoint yourself, then select the verification checkbox and save. Unconfirmed sources are neither contacted nor downloaded. Confirmed choices persist across restarts and file renames detected by inode.
 
@@ -119,7 +119,9 @@ Backups live beside each image in `.appvault-backups/<id>/`. This directory is i
 
 ## Metadata and persistence
 
-Type 2 inspection reads ELF sections, SquashFS metadata, selected desktop/AppStream files, `.DirIcon`, and matching image resources. Gzip, XZ, Zstd and LZ4 SquashFS compression are supported. Type 1 ISO images are recognized and listed with a clear legacy metadata limitation. Unsupported filesystems or missing fields produce unknown values and diagnostics rather than made-up metadata. Input lengths, filesystem inode counts, XML nesting, image dimensions and extracted resource sizes are bounded. This is defensive parsing, not an OS sandbox around parser libraries.
+Type 2 inspection reads ELF sections, SquashFS metadata, selected desktop/AppStream files, `.DirIcon`, and matching image resources. Gzip, XZ, Zstd and LZ4 SquashFS compression are supported. Type 1 ISO images are recognized and listed with a clear legacy metadata limitation. Embedded versions take precedence; when absent, a single explicit dotted version in the AppImage filename is used and identified as filename evidence in the metadata diagnostics. Architecture numbers and ambiguous filenames are not treated as versions, and AppStream release history is never substituted for the installed version. Remembered versions from managed updates survive metadata refreshes even when the original filename still contains an older version.
+
+For verified direct download endpoints without a configured version, update checks follow HTTPS redirects and inspect the final URL and `Content-Disposition` filename using HEAD requests (or a header-only Range GET when HEAD is unsupported). This reads published versions such as LM Studio's `0.4.31-1` without downloading the application; it compares correctly with the installed `0.4.31+1`. The original dynamic source URL remains saved for future checks. Sources that expose no version still support manual downloads, with **Latest version unknown** shown separately from **Installed version unknown**. Unsupported filesystems or missing fields produce unknown values and diagnostics rather than made-up metadata. Input lengths, filesystem inode counts, XML nesting, image dimensions and extracted resource sizes are bounded. This is defensive parsing, not an OS sandbox around parser libraries.
 
 Files use the XDG conventions:
 
@@ -144,6 +146,7 @@ State uses small, atomically replaced JSON documents rather than a database runt
 | `scanner` | Shallow discovery, fingerprint caching, rename/removal reconciliation, nonrecursive notify watcher with 600 ms debounce |
 | `appimage` | Bounded ELF, AppImage and filesystem-header validation; `.upd_info` reads |
 | `metadata` | Selective SquashFS metadata reads, AppStream parsing and safe PNG/SVG icon rasterization |
+| `versions` | Conservative filename version hints, build/prerelease suffixes and architecture-number rejection |
 | `desktop` | XDG entry indexing, executable matching, sanitized integration and ownership tracking |
 | `providers` | Extensible `UpdateProvider` trait; GitHub, GitLab, zsync, AppStream and manual/direct resolution |
 | `updater` | HTTPS streaming, integrity checks, cancellation, locks, backups, atomic replacement and rollback |
