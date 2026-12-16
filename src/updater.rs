@@ -279,13 +279,33 @@ async fn update_with_policy(
     policy: CommitPolicy,
 ) -> Result<PathBuf> {
     let _lock = AppLock::acquire(&app.id)?;
+    assert_current(app)?;
+    check_running(app, policy)?;
+    let staging = download_validated(client, app, release, cancel.clone(), progress).await?;
+    let app = app.clone();
+    let retention = config.backup_retention;
+    tokio::task::spawn_blocking(move || {
+        let _commit_lock = _lock;
+        ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");
+        install_with_policy(&app, staging, retention, policy)
+    })
+    .await?
+}
+
+/// Download and inspect an image without executing it or changing a destination.
+/// Callers keep the returned temporary file until their atomic commit succeeds.
+pub(crate) async fn download_validated(
+    client: &reqwest::Client,
+    app: &AppRecord,
+    release: &Release,
+    cancel: Arc<AtomicBool>,
+    progress: impl Fn(Progress) + Send + Sync + 'static,
+) -> Result<tempfile::NamedTempFile> {
     ensure!(
         app.source.as_ref().is_some_and(|s| s.verified),
         "Update source has not been confirmed"
     );
     crate::providers::https(&release.url)?;
-    assert_current(app)?;
-    check_running(app, policy)?;
     let mut staging = tempfile::Builder::new()
         .prefix(".appvault-download-")
         .tempfile_in(app.path.parent().context("No application directory")?)?;
@@ -451,18 +471,18 @@ async fn update_with_policy(
         downloaded,
         total: Some(downloaded),
         bytes_per_second: 0.,
-        phase: "Validating and saving backup".into(),
+        phase: "Validating download".into(),
     });
     let app = app.clone();
-    let retention = config.backup_retention;
     tokio::task::spawn_blocking(move || {
-        let _commit_lock = _lock;
         ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");
         if let Some(signature) = signature {
             verify_signature(staging.path(), signature.path(), pinned.as_deref())?;
         }
         ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");
-        install_with_policy(&app, staging, retention, policy)
+        validate_replacement(&app, staging.path())?;
+        ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");
+        Ok(staging)
     })
     .await?
 }

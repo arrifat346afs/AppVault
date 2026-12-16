@@ -78,6 +78,14 @@ Release providers also recognize split AppImages named `Application.AppImage.par
 
 When a SHA-256/SHA-1 is supplied, a mismatch aborts replacement. If no checksum is available but a detached signature is published, GnuPG must validate it against a fully trusted key in your keyring or the full signing fingerprint configured for that source. Keys are never imported or fetched automatically. Configuring a fingerprint requires a detached signature even if a checksum also exists. Embedded AppImage `.sha256_sig` signatures and arbitrary signing formats are not currently verified; unsupported native update transports such as Pling are not automatically resolved.
 
+## Install an application from GitHub
+
+1. Select **Add from GitHub** above the library and paste the application's official repository URL, such as `https://github.com/owner/repository`.
+2. Select **Find AppImage**. AppVault checks published releases for a Linux AppImage matching your system architecture and the stable/prerelease preference in Settings, then shows the filename, version, size, and destination. It does not build the repository. If several different applications or indistinguishable variants are published, click a filename once; no pattern needs to be typed.
+3. Select **Install and integrate**. The download runs in the background with progress, speed, and cancellation. It is checked using available checksums/signatures and validated as a compatible AppImage before being saved in your configured Applications directory. Existing files are never overwritten. A desktop launcher and icon are installed without launching the application.
+
+The repository and selected application family are remembered for future update checks, including after restarting AppVault. You do not need to paste the URL again. The explicit install creates a launcher even when automatic integration or discovery is disabled. If launcher creation fails, the valid download remains in the library with its source saved and a diagnostic explaining how to retry integration. Repositories without a compatible published AppImage report an error; source code and other package formats are not substituted.
+
 ## Add or edit an unknown source
 
 For a one-time setup that keeps following new releases, enter a GitHub repository or Releases link such as `https://github.com/owner/repository`. AppVault recognizes it automatically and stores the repository, not a particular version's file URL. The same source is reused for future checks and downloads, including the public release-page fallback when the API is unavailable due to rate limiting. Leave Advanced options unchanged to use automatic file matching and follow new versions. Automatic installation is still an explicit Settings preference; no source needs to be re-entered for each update.
@@ -139,6 +147,7 @@ State uses small, atomically replaced JSON documents rather than a database runt
 | `desktop` | XDG entry indexing, executable matching, sanitized integration and ownership tracking |
 | `providers` | Extensible `UpdateProvider` trait; GitHub, GitLab, zsync, AppStream and manual/direct resolution |
 | `updater` | HTTPS streaming, integrity checks, cancellation, locks, backups, atomic replacement and rollback |
+| `installer` | GitHub repository inspection, compatible release preview, safe new AppImage installation and explicit desktop integration |
 | `self_manage` | First-launch AppImage installation, stable AppVault launcher, built-in release source and self-update registration |
 | `storage`, `config` | Versioned atomic persistence, XDG paths and validated preferences |
 | `launcher` | Direct process spawning and desktop folder/URL opening without shell evaluation |

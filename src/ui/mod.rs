@@ -1,4 +1,5 @@
 mod branding;
+mod github_install;
 mod theme;
 
 pub use branding::icon_data;
@@ -173,6 +174,7 @@ pub struct AppVault {
     self_busy: bool,
     self_dialog: Option<SelfTask>,
     self_prompt_seen: bool,
+    github: github_install::GithubInstaller,
 }
 impl AppVault {
     pub fn new(cc: &eframe::CreationContext<'_>, config: Config) -> anyhow::Result<Self> {
@@ -207,6 +209,7 @@ impl AppVault {
             self_busy: false,
             self_dialog: None,
             self_prompt_seen: false,
+            github: github_install::GithubInstaller::default(),
         };
         this.theme(&cc.egui_ctx);
         #[cfg(feature = "ui-smoke")]
@@ -233,6 +236,29 @@ impl AppVault {
     fn events(&mut self, ctx: &egui::Context) {
         while let Ok(e) = self.backend.rx.try_recv() {
             match e {
+                Event::GithubResult(result) => {
+                    self.github.busy = false;
+                    match result {
+                        Ok(plan) => {
+                            self.github.plan = Some(plan);
+                            self.github.error = None;
+                            self.github.choices.clear();
+                        }
+                        Err(error) => {
+                            self.github.plan = None;
+                            self.github.error = Some(error.message);
+                            self.github.choices = error.choices;
+                        }
+                    }
+                }
+                Event::GithubInstalled(success) => {
+                    self.github.busy = false;
+                    if success {
+                        self.github = github_install::GithubInstaller::default();
+                        self.page = Page::All;
+                        self.search.clear();
+                    }
+                }
                 Event::SelfBusy(busy) => self.self_busy = busy,
                 Event::SelfStatus(status) => {
                     if !self.self_prompt_seen
@@ -392,6 +418,9 @@ impl AppVault {
             });
     }
     fn toolbar_actions(&mut self, ui: &mut egui::Ui) {
+        if theme::action(ui, "Add from GitHub", ButtonKind::Secondary, true).clicked() {
+            self.github.open = true;
+        }
         if theme::action(ui, "Check for updates", ButtonKind::Primary, true).clicked() {
             self.backend.send(Command::Check(None));
         }
@@ -1285,6 +1314,7 @@ impl AppVault {
         });
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
+        self.github_install_dialog(ctx);
         self.self_install_dialog(ctx);
         if let Some(mut source) = self.source.take() {
             let mut open = true;

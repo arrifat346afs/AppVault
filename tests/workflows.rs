@@ -380,6 +380,7 @@ fn removal_workflows(root: &std::path::Path) {
 }
 
 fn dynamic_github_workflow() {
+    use sha2::{Digest, Sha256};
     use std::{
         io::Read,
         net::TcpListener,
@@ -406,6 +407,12 @@ fn dynamic_github_workflow() {
     let server_routes = routes.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let server_stop = stop.clone();
+    let fixture_dir = tempfile::tempdir().unwrap();
+    let image = fixture_dir.path().join("App-v2.0-x86_64.AppImage");
+    fixture_named(&image, Some("2.0"), 62, "GitHub Installed App");
+    let payload = fs::read(&image).unwrap();
+    let digest = hex::encode(Sha256::digest(&payload));
+    let server_digest = digest.clone();
     let server = std::thread::spawn(move || {
         while !server_stop.load(Ordering::Relaxed) {
             let (tcp, _) = match listener.accept() {
@@ -433,6 +440,16 @@ fn dynamic_github_workflow() {
                 .nth(1)
                 .unwrap();
             server_routes.lock().unwrap().push(path.to_owned());
+            if path.starts_with("/owner/App/releases/download/") {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                let _ = stream.write_all(&payload);
+                let _ = stream.flush();
+                continue;
+            }
             let version = format!("v{}.0", server_generation.load(Ordering::Relaxed));
             let (status, headers, body) = if path.starts_with("/repos/owner/App/releases") {
                 (
@@ -461,7 +478,7 @@ fn dynamic_github_workflow() {
                     String::new(),
                     format!(
                         "<ul><li><a href=\"/owner/App/releases/download/{version}/App-{version}-x86_64.AppImage\">AppImage</a><span>sha256:{}</span></li></ul>",
-                        "ab".repeat(32)
+                        server_digest
                     ),
                 )
             } else {
@@ -510,10 +527,197 @@ fn dynamic_github_workflow() {
         let release = app.release.as_ref().unwrap();
         assert_eq!(release.version, "v2.0");
         assert!(release.url.ends_with("App-v2.0-x86_64.AppImage"));
-        assert_eq!(
-            release.checksum.as_deref(),
-            Some("abababababababababababababababababababababababababababababababab")
-        );
+        assert_eq!(release.checksum.as_deref(), Some(digest.as_str()));
+        if appvault::installer::architecture().ok() == Some("x86_64") {
+            let cfg = Config {
+                directory: fixture_dir.path().join("Installed apps with spaces"),
+                auto_integrate: false,
+                auto_discover: false,
+                monitor: false,
+                auto_check: false,
+                ..Default::default()
+            };
+            let plan = appvault::installer::inspect_repository(
+                &client,
+                "https://github.com/owner/App/releases/latest",
+                "",
+                &cfg,
+            )
+            .await
+            .unwrap();
+            assert_eq!(plan.source.url, "https://github.com/owner/App");
+            assert_eq!(plan.release.asset_name, "App-v2.0-x86_64.AppImage");
+            assert!(plan.source.release_tag.is_none());
+            assert!(plan.source.asset_pattern.is_empty());
+            assert!(!plan.path().unwrap().exists());
+
+            // Each failed download leaves no executable, launcher, or staging file behind.
+            for (status, body, checksum) in [
+                (
+                    "500 Internal Server Error",
+                    b"download failed".to_vec(),
+                    None,
+                ),
+                ("200 OK", b"<html>not an AppImage</html>".to_vec(), None),
+                ("200 OK", fs::read(&image).unwrap(), Some("00".repeat(32))),
+            ] {
+                let mut broken = plan.clone();
+                broken.release.url = tls_server(status, body, None);
+                broken.release.checksum = checksum;
+                broken.release.checksum_kind = Some("sha256".into());
+                assert!(
+                    appvault::installer::install(
+                        &client,
+                        broken,
+                        &cfg,
+                        Arc::new(AtomicBool::new(false)),
+                        |_| {}
+                    )
+                    .await
+                    .is_err()
+                );
+                assert!(!plan.path().unwrap().exists());
+                assert_eq!(fs::read_dir(&cfg.directory).unwrap().count(), 0);
+            }
+            assert!(
+                appvault::installer::install(
+                    &client,
+                    plan.clone(),
+                    &cfg,
+                    Arc::new(AtomicBool::new(true)),
+                    |_| {}
+                )
+                .await
+                .is_err()
+            );
+            assert!(!plan.path().unwrap().exists());
+            let mut changed = cfg.clone();
+            changed.prerelease = true;
+            assert!(
+                appvault::installer::install(
+                    &client,
+                    plan.clone(),
+                    &changed,
+                    Arc::new(AtomicBool::new(false)),
+                    |_| {}
+                )
+                .await
+                .is_err()
+            );
+            let mut unsafe_name = plan.clone();
+            unsafe_name.release.asset_name = "../outside.AppImage".into();
+            assert!(
+                appvault::installer::install(
+                    &client,
+                    unsafe_name,
+                    &cfg,
+                    Arc::new(AtomicBool::new(false)),
+                    |_| {}
+                )
+                .await
+                .is_err()
+            );
+            let wrong_image = fixture_dir.path().join("wrong-architecture.AppImage");
+            fixture(&wrong_image, Some("2.0"), 183);
+            let mut wrong_arch = plan.clone();
+            wrong_arch.release.url = tls_server("200 OK", fs::read(wrong_image).unwrap(), None);
+            wrong_arch.release.checksum = None;
+            assert!(
+                appvault::installer::install(
+                    &client,
+                    wrong_arch,
+                    &cfg,
+                    Arc::new(AtomicBool::new(false)),
+                    |_| {}
+                )
+                .await
+                .is_err()
+            );
+            assert!(!plan.path().unwrap().exists());
+
+            // The coordinator must add/save the record even with automatic discovery disabled.
+            let backend =
+                appvault::tasks::Backend::with_client(cfg.clone(), || {}, client.clone()).unwrap();
+            backend.send(appvault::tasks::Command::InstallGithub(Box::new(
+                plan.clone(),
+            )));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let mut installed = loop {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "GitHub install did not finish"
+                );
+                if let Ok(appvault::tasks::Event::Snapshot(apps)) = backend
+                    .rx
+                    .recv_timeout(std::time::Duration::from_millis(200))
+                    && let Some(app) = apps.into_iter().find(|a| a.path == plan.path().unwrap())
+                {
+                    break app;
+                }
+            };
+            drop(backend);
+            assert!(installed.executable);
+            assert_eq!(installed.metadata.name, "GitHub Installed App");
+            assert_eq!(installed.metadata.version.as_deref(), Some("2.0"));
+            assert!(installed.metadata.icon.as_ref().unwrap().is_file());
+            assert!(installed.integrated());
+            assert!(desktop::is_owned(&installed.desktop_entries[0]));
+            assert!(desktop::references(
+                &fs::read_to_string(&installed.desktop_entries[0]).unwrap(),
+                &installed.path
+            ));
+            assert!(plan.already_installed(std::slice::from_ref(&installed)));
+            let db = appvault::storage::Database::load(
+                &appvault::config::state_dir().join("library.json"),
+            )
+            .unwrap();
+            assert_eq!(
+                db.apps
+                    .iter()
+                    .find(|a| a.id == installed.id)
+                    .unwrap()
+                    .source,
+                installed.source
+            );
+            let original = fs::read(&installed.path).unwrap();
+            assert!(
+                appvault::installer::install(
+                    &client,
+                    plan.clone(),
+                    &cfg,
+                    Arc::new(AtomicBool::new(false)),
+                    |_| {}
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(fs::read(&installed.path).unwrap(), original);
+            generation.store(3, Ordering::Relaxed);
+            providers::check(&client, &mut installed, false).await;
+            assert_eq!(
+                installed.update_state,
+                UpdateState::Available,
+                "{:?}",
+                installed.error
+            );
+            assert_eq!(installed.release.as_ref().unwrap().version, "v3.0");
+            let next = appvault::installer::inspect_repository(
+                &client,
+                "https://github.com/owner/App",
+                "",
+                &cfg,
+            )
+            .await
+            .unwrap();
+            assert!(
+                next.already_installed(std::slice::from_ref(&installed)),
+                "A new version filename must not install the same application twice"
+            );
+            assert_eq!(
+                installed.source.as_ref().unwrap().url,
+                "https://github.com/owner/App"
+            );
+        }
     });
     assert_eq!(
         app.source.as_ref().unwrap().url,

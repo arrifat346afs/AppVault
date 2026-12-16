@@ -39,6 +39,8 @@ pub enum Command {
     Shutdown,
     SelfManage(SelfTask),
     DismissSelfInstall,
+    FindGithub(String, String),
+    InstallGithub(Box<crate::installer::InstallPlan>),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelfTask {
@@ -58,12 +60,20 @@ pub enum Event {
     Icon(String, Vec<u8>, [usize; 2]),
     SelfStatus(Box<crate::self_manage::Status>),
     SelfBusy(bool),
+    GithubResult(Result<Box<crate::installer::InstallPlan>, GithubError>),
+    GithubInstalled(bool),
+}
+pub struct GithubError {
+    pub message: String,
+    pub choices: Vec<crate::model::AssetChoice>,
 }
 enum Done {
     Scan(Result<crate::scanner::ScanResult>),
     Check(Box<AppRecord>),
     Action(String, Result<String>, bool, Option<Box<Release>>),
     SelfAction(SelfTask, Result<Box<crate::self_manage::Status>>),
+    GithubProbe(Result<Box<crate::installer::InstallPlan>>),
+    GithubInstall(Result<Box<crate::installer::InstallOutcome>>),
 }
 
 #[derive(Clone)]
@@ -161,6 +171,7 @@ fn coordinate(
     let mut known_versions: HashMap<String, Option<String>> = HashMap::new();
     let mut managed_hints = HashMap::new();
     let mut pending_self_task = None;
+    let mut pending_github_install = None;
     let mut self_check_record = None;
     let mut scanning = false;
     let mut pending_scan = config.auto_discover;
@@ -187,7 +198,7 @@ fn coordinate(
             }
             rewatch = false;
         }
-        if pending_scan && !scanning && busy.is_empty() {
+        if pending_scan && !scanning && busy.is_empty() && pending_github_install.is_none() {
             scanning = true;
             pending_scan = false;
             emit.send(Event::Scanning(true));
@@ -208,6 +219,59 @@ fn coordinate(
         }
         while let Ok(done) = done_rx.try_recv() {
             match done {
+                Done::GithubProbe(result) => {
+                    busy.remove(crate::installer::ID);
+                    emit.send(Event::Finished(crate::installer::ID.into()));
+                    let result = result.and_then(|plan| {
+                        anyhow::ensure!(
+                            !plan.already_installed(&db.apps),
+                            "This AppImage is already installed. Check for updates in your library."
+                        );
+                        Ok(plan)
+                    });
+                    emit.send(Event::GithubResult(result.map_err(|error| {
+                        GithubError {
+                            message: format!("{error:#}"),
+                            choices: error
+                                .downcast_ref::<crate::providers::AssetSelectionError>()
+                                .map(|e| e.choices.clone())
+                                .unwrap_or_default(),
+                        }
+                    })));
+                }
+                Done::GithubInstall(result) => {
+                    busy.remove(crate::installer::ID);
+                    emit.send(Event::Finished(crate::installer::ID.into()));
+                    match result {
+                        Ok(outcome) => {
+                            let name = outcome.app.metadata.name.clone();
+                            let integrated = outcome.app.integrated();
+                            db.apps.retain(|app| app.path != outcome.app.path);
+                            db.apps.push(outcome.app);
+                            dirty = true;
+                            emit.send(Event::GithubInstalled(true));
+                            emit.send(Event::Notice(
+                                format!(
+                                    "{name} installed{}",
+                                    if integrated { " and integrated" } else { "" }
+                                ),
+                                false,
+                            ));
+                            if !outcome.warnings.is_empty() {
+                                emit.send(Event::Notice(outcome.warnings.join("\n"), true));
+                            }
+                        }
+                        Err(error) => {
+                            let message = format!("{error:#}");
+                            emit.send(Event::GithubInstalled(false));
+                            emit.send(Event::GithubResult(Err(GithubError {
+                                message: message.clone(),
+                                choices: vec![],
+                            })));
+                            emit.send(Event::Notice(message, true));
+                        }
+                    }
+                }
                 Done::SelfAction(task, result) => {
                     busy.remove(crate::self_manage::ID);
                     emit.send(Event::Finished(crate::self_manage::ID.into()));
@@ -436,16 +500,99 @@ fn coordinate(
         }
         if !scanning
             && busy.is_empty()
+            && pending_github_install.is_none()
             && let Some(task) = pending_self_task.take()
         {
             let _ = self_tx.send(Command::SelfManage(task));
         }
-        let command = match rx.recv_timeout(Duration::from_millis(80)) {
-            Ok(c) => c,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => break,
+        // Read queued cancellations before starting an installation that was waiting for a scan.
+        let command = if !scanning && busy.is_empty() && pending_github_install.is_some() {
+            match rx.try_recv() {
+                Ok(c) => c,
+                Err(mpsc::TryRecvError::Empty) => {
+                    Command::InstallGithub(pending_github_install.take().unwrap())
+                }
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv_timeout(Duration::from_millis(80)) {
+                Ok(c) => c,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            }
         };
         match command {
+            Command::FindGithub(url, pattern) => {
+                if busy.contains_key(crate::installer::ID) || pending_github_install.is_some() {
+                    continue;
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                busy.insert(crate::installer::ID.into(), cancel.clone());
+                let tx = done_tx.clone();
+                let c = config.clone();
+                let http = client.clone();
+                let limit = check_limit.clone();
+                rt.spawn(async move {
+                    let result = tokio::select! {
+                        result = async {
+                            let _permit = limit.acquire().await?;
+                            crate::installer::inspect_repository(&http, &url, &pattern, &c).await.map(Box::new)
+                        } => result,
+                        _ = crate::updater::wait_cancel(cancel) => Err(anyhow::anyhow!("Repository check cancelled")),
+                    };
+                    let _ = tx.send(Done::GithubProbe(result));
+                });
+            }
+            Command::InstallGithub(plan) => {
+                if busy.contains_key(crate::installer::ID) {
+                    continue;
+                }
+                if scanning || !busy.is_empty() {
+                    pending_github_install = Some(plan);
+                    emit.send(Event::Progress(
+                        crate::installer::ID.into(),
+                        Progress {
+                            phase: "Waiting for current tasks".into(),
+                            ..Default::default()
+                        },
+                    ));
+                    continue;
+                }
+                if !plan.matches(&config) || plan.already_installed(&db.apps) {
+                    emit.send(Event::GithubResult(Err(GithubError {
+                        message: "Settings or the library changed. Find the AppImage again before installing.".into(),
+                        choices: vec![],
+                    })));
+                    emit.send(Event::Finished(crate::installer::ID.into()));
+                    continue;
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                busy.insert(crate::installer::ID.into(), cancel.clone());
+                emit.send(Event::Progress(
+                    crate::installer::ID.into(),
+                    Progress {
+                        phase: "Preparing download".into(),
+                        ..Default::default()
+                    },
+                ));
+                let tx = done_tx.clone();
+                let c = config.clone();
+                let http = client.clone();
+                let e = emit.clone();
+                let limit = download_limit.clone();
+                rt.spawn(async move {
+                    let result = async {
+                        let _permit = tokio::select! {
+                            permit = limit.acquire() => permit?,
+                            _ = crate::updater::wait_cancel(cancel.clone()) => anyhow::bail!("Download cancelled"),
+                        };
+                        crate::installer::install(&http, *plan, &c, cancel, move |progress| {
+                            e.send(Event::Progress(crate::installer::ID.into(), progress));
+                        }).await.map(Box::new)
+                    }.await;
+                    let _ = tx.send(Done::GithubInstall(result));
+                });
+            }
             Command::DismissSelfInstall => {
                 config.self_install_prompt_dismissed = true;
                 if let Err(e) = config.save() {
@@ -557,6 +704,13 @@ fn coordinate(
                 }
             }
             Command::Cancel(id) => {
+                if id == crate::installer::ID && pending_github_install.take().is_some() {
+                    emit.send(Event::Finished(id.clone()));
+                    emit.send(Event::GithubResult(Err(GithubError {
+                        message: "Installation cancelled".into(),
+                        choices: vec![],
+                    })));
+                }
                 if id == crate::self_manage::ID && pending_self_task.take().is_some() {
                     emit.send(Event::SelfBusy(false));
                 }
@@ -696,9 +850,12 @@ fn coordinate(
                 }
             }
             action => {
-                if busy.contains_key(crate::self_manage::ID) {
+                if busy.contains_key(crate::self_manage::ID)
+                    || busy.contains_key(crate::installer::ID)
+                {
                     emit.send(Event::Notice(
-                        "Wait for AppVault's current task before changing application files".into(),
+                        "Wait for the current installation before changing application files"
+                            .into(),
                         true,
                     ));
                     continue;

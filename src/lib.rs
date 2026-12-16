@@ -1,6 +1,7 @@
 pub mod appimage;
 pub mod config;
 pub mod desktop;
+pub mod installer;
 pub mod launcher;
 pub mod metadata;
 pub mod model;
