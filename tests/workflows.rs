@@ -103,7 +103,7 @@ fn catalog_icon_workflow() {
     use appvault::catalog;
     use image::ImageEncoder;
     let mut pixels = vec![0u8; 192 * 192 * 4];
-    for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+    for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         pixel.copy_from_slice(&[
             (index.wrapping_mul(31) ^ (index >> 7)) as u8,
             (index.wrapping_mul(17) ^ (index >> 3)) as u8,
