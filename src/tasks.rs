@@ -39,8 +39,10 @@ pub enum Command {
     Shutdown,
     SelfManage(SelfTask),
     DismissSelfInstall,
-    FindGithub(String, String),
+    FindSource(UpdateSource, Option<String>),
     InstallGithub(Box<crate::installer::InstallPlan>),
+    LoadCatalog(bool),
+    CatalogIcon(String, String),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelfTask {
@@ -62,6 +64,8 @@ pub enum Event {
     SelfBusy(bool),
     GithubResult(Result<Box<crate::installer::InstallPlan>, GithubError>),
     GithubInstalled(bool),
+    Catalog(Result<Box<crate::catalog::Catalog>, String>, bool),
+    CatalogIcon(String, Result<(Vec<u8>, [usize; 2]), String>),
 }
 pub struct GithubError {
     pub message: String,
@@ -74,6 +78,8 @@ enum Done {
     SelfAction(SelfTask, Result<Box<crate::self_manage::Status>>),
     GithubProbe(Result<Box<crate::installer::InstallPlan>>),
     GithubInstall(Result<Box<crate::installer::InstallOutcome>>),
+    Catalog(Result<Box<crate::catalog::Catalog>>, bool),
+    CatalogIcon(String, Result<(Vec<u8>, [usize; 2])>),
 }
 
 #[derive(Clone)]
@@ -183,6 +189,9 @@ fn coordinate(
     let mut dirty = false;
     let mut download_limit = Arc::new(tokio::sync::Semaphore::new(config.download_concurrency));
     let check_limit = Arc::new(tokio::sync::Semaphore::new(4));
+    let icon_limit = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut catalog_loading = false;
+    let mut catalog_icons = HashSet::new();
     emit.send(Event::Snapshot(db.apps.clone()));
     let _ = self_tx.send(Command::SelfManage(SelfTask::Refresh));
     loop {
@@ -219,6 +228,17 @@ fn coordinate(
         }
         while let Ok(done) = done_rx.try_recv() {
             match done {
+                Done::Catalog(result, refreshing) => {
+                    catalog_loading = refreshing;
+                    emit.send(Event::Catalog(
+                        result.map_err(|e| format!("{e:#}")),
+                        refreshing,
+                    ));
+                }
+                Done::CatalogIcon(id, result) => {
+                    catalog_icons.remove(&id);
+                    emit.send(Event::CatalogIcon(id, result.map_err(|e| format!("{e:#}"))));
+                }
                 Done::GithubProbe(result) => {
                     busy.remove(crate::installer::ID);
                     emit.send(Event::Finished(crate::installer::ID.into()));
@@ -555,7 +575,49 @@ fn coordinate(
             }
         };
         match command {
-            Command::FindGithub(url, pattern) => {
+            Command::LoadCatalog(force) => {
+                if catalog_loading {
+                    continue;
+                }
+                catalog_loading = true;
+                let tx = done_tx.clone();
+                let http = client.clone();
+                rt.spawn(async move {
+                    let cached = tokio::task::spawn_blocking(|| {
+                        crate::catalog::read_cache(&crate::catalog::cache_path())
+                    })
+                    .await;
+                    if let Ok(Ok(Some(cached))) = cached {
+                        let now = crate::updater::now();
+                        let refresh = force
+                            || now.saturating_sub(cached.fetched_at) >= crate::catalog::MAX_AGE
+                            || cached.fetched_at > now.saturating_add(300);
+                        let _ = tx.send(Done::Catalog(Ok(Box::new(cached)), refresh));
+                        if !refresh {
+                            return;
+                        }
+                    }
+                    let result = crate::catalog::fetch(&http).await.map(Box::new);
+                    let _ = tx.send(Done::Catalog(result, false));
+                });
+            }
+            Command::CatalogIcon(id, url) => {
+                if !catalog_icons.insert(id.clone()) {
+                    continue;
+                }
+                let tx = done_tx.clone();
+                let http = client.clone();
+                let limit = icon_limit.clone();
+                rt.spawn(async move {
+                    let result = async {
+                        let _permit = limit.acquire().await?;
+                        crate::catalog::load_icon(&http, &url).await
+                    }
+                    .await;
+                    let _ = tx.send(Done::CatalogIcon(id, result));
+                });
+            }
+            Command::FindSource(source, name) => {
                 if busy.contains_key(crate::installer::ID) || pending_github_install.is_some() {
                     continue;
                 }
@@ -569,7 +631,7 @@ fn coordinate(
                     let result = tokio::select! {
                         result = async {
                             let _permit = limit.acquire().await?;
-                            crate::installer::inspect_repository(&http, &url, &pattern, &c).await.map(Box::new)
+                            crate::installer::inspect_source(&http, source, &c, name.as_deref()).await.map(Box::new)
                         } => result,
                         _ = crate::updater::wait_cancel(cancel) => Err(anyhow::anyhow!("Repository check cancelled")),
                     };
@@ -861,7 +923,7 @@ fn coordinate(
                 });
             }
             Command::ClearCache => {
-                if scanning || !busy.is_empty() {
+                if scanning || !busy.is_empty() || catalog_loading || !catalog_icons.is_empty() {
                     emit.send(Event::Notice(
                         "Wait for current tasks before clearing the cache".into(),
                         true,

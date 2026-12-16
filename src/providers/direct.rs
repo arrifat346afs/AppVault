@@ -2,7 +2,7 @@
 use super::*;
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 
-pub(super) async fn inspect_endpoint(
+pub(crate) async fn inspect_endpoint(
     client: &reqwest::Client,
     source: &UpdateSource,
     arch: &str,

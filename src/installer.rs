@@ -96,7 +96,7 @@ pub async fn inspect_repository(
 ) -> Result<InstallPlan> {
     let source = UpdateSource {
         kind: SourceKind::GitHub,
-        url: crate::providers::github::repository_url(url.trim())?.to_string(),
+        url: url.trim().into(),
         // The user explicitly supplied this repository and reviews its asset before installation.
         verified: true,
         asset_pattern: pattern.into(),
@@ -105,9 +105,63 @@ pub async fn inspect_repository(
         release_tag: None,
         signing_fingerprint: None,
     };
+    inspect_source(client, source, config, None).await
+}
+
+pub fn normalize_source(mut source: UpdateSource) -> Result<UpdateSource> {
+    let mut url = crate::providers::https(source.url.trim())?;
+    match source.kind {
+        SourceKind::GitHub => url = crate::providers::github::repository_url(source.url.trim())?,
+        SourceKind::GitLab => {
+            let project = url
+                .path()
+                .trim_matches('/')
+                .trim_end_matches(".git")
+                .to_owned();
+            ensure!(
+                project.split('/').count() >= 2
+                    && project
+                        .split('/')
+                        .all(|part| !part.is_empty() && !matches!(part, "." | ".."))
+                    && !project.contains("/-/")
+                    && !project.ends_with("/releases"),
+                "Use a GitLab project URL"
+            );
+            url.set_path(&project);
+            url.set_query(None);
+            url.set_fragment(None);
+        }
+        SourceKind::Direct => {}
+        _ => anyhow::bail!("New installations support GitHub, GitLab, and direct HTTPS AppImages"),
+    }
+    source.url = url.to_string();
+    Ok(source)
+}
+
+pub async fn inspect_source(
+    client: &reqwest::Client,
+    source: UpdateSource,
+    config: &Config,
+    name: Option<&str>,
+) -> Result<InstallPlan> {
+    let source = normalize_source(source)?;
+    ensure!(source.verified, "Confirm the download source first");
     let architecture = architecture()?.to_owned();
-    let release =
-        crate::providers::resolve(client, &source, &architecture, config.prerelease).await?;
+    let context = AppRecord {
+        source: Some(source.clone()),
+        metadata: Metadata {
+            name: name.unwrap_or_default().into(),
+            architecture: architecture.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut release =
+        crate::providers::resolve_for_app(client, &context, config.prerelease).await?;
+    if source.kind == SourceKind::Direct && !safe_filename(&release.asset_name) {
+        release =
+            crate::providers::direct::inspect_endpoint(client, &source, &architecture).await?;
+    }
     let plan = InstallPlan {
         source,
         release,
@@ -136,11 +190,8 @@ pub async fn install(
         plan.matches(config),
         "Settings changed. Find the AppImage again before installing."
     );
-    ensure!(
-        plan.source.kind == SourceKind::GitHub && plan.source.verified,
-        "Confirm a GitHub repository first"
-    );
-    crate::providers::github::repository_url(&plan.source.url)?;
+    ensure!(plan.source.verified, "Confirm the download source first");
+    normalize_source(plan.source.clone())?;
     ensure!(
         plan.architecture == architecture()?,
         "The AppImage is for another architecture"

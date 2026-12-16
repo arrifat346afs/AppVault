@@ -1,4 +1,5 @@
 pub mod appimage;
+pub mod catalog;
 pub mod config;
 pub mod desktop;
 pub mod installer;

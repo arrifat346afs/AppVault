@@ -94,6 +94,154 @@ fn sandbox_workflows() {
     coordinator_workflow(&apps, cfg);
     self_management_workflow(&root.join("self-management"));
     dynamic_github_workflow();
+    catalog_install_workflow(&root.join("catalog-install"));
+    catalog_cache_workflow(&root.join("catalog-cache"));
+}
+
+fn catalog_cache_workflow(root: &std::path::Path) {
+    use appvault::{
+        catalog, storage,
+        tasks::{Backend, Command, Event},
+    };
+    fs::create_dir(root).unwrap();
+    let data = serde_json::to_vec(&serde_json::json!({"version":1,"items":[{
+        "name":"Offline_App","categories":["Utility"],"links":[{"type":"GitHub","url":"publisher/offline"}]
+    }]})).unwrap();
+    let catalog = catalog::parse(&data, updater::now()).unwrap();
+    let cache = catalog::cache_path();
+    storage::atomic_json(&cache, &catalog).unwrap();
+    let original = fs::read(&cache).unwrap();
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .resolve("appimage.github.io", ([127, 0, 0, 1], 9).into())
+        .connect_timeout(std::time::Duration::from_millis(200))
+        .timeout(std::time::Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let cfg = Config {
+        directory: root.join("Applications"),
+        auto_discover: false,
+        auto_check: false,
+        monitor: false,
+        ..Default::default()
+    };
+    let backend = Backend::with_client(cfg, || {}, client).unwrap();
+    backend.send(Command::LoadCatalog(false));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Fresh cached catalog was not returned"
+        );
+        if let Ok(Event::Catalog(result, refreshing)) = backend
+            .rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+        {
+            assert!(!refreshing);
+            assert_eq!(result.unwrap().entries[0].name, "Offline App");
+            break;
+        }
+    }
+    backend.send(Command::LoadCatalog(true));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut received_cache = false;
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Offline catalog refresh did not finish"
+        );
+        if let Ok(Event::Catalog(result, refreshing)) = backend
+            .rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+        {
+            match result {
+                Ok(catalog) => {
+                    assert!(refreshing);
+                    assert_eq!(catalog.entries[0].name, "Offline App");
+                    received_cache = true;
+                }
+                Err(_) => {
+                    assert!(!refreshing && received_cache);
+                    break;
+                }
+            }
+        }
+    }
+    assert_eq!(fs::read(&cache).unwrap(), original);
+    drop(backend);
+}
+
+fn catalog_install_workflow(root: &std::path::Path) {
+    use appvault::{catalog, installer};
+    if installer::architecture().ok() != Some("x86_64") {
+        return;
+    }
+    fs::create_dir(root).unwrap();
+    let image = root.join("source.AppImage");
+    fixture_named(&image, Some("2.0"), 62, "Catalog Fixture");
+    let url = tls_server("200 OK", fs::read(image).unwrap(), None);
+    let data = serde_json::to_vec(&serde_json::json!({"version":1,"items":[{
+        "name":"Catalog_Fixture","description":null,"categories":["Utility"],"icons":null,
+        "links":[{"type":"Download","url":url}]
+    }]}))
+    .unwrap();
+    let catalog = catalog::parse(&data, updater::now()).unwrap();
+    let entry = &catalog.entries[0];
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let cfg = Config {
+        directory: root.join("Applications"),
+        auto_integrate: false,
+        auto_discover: false,
+        auto_check: false,
+        ..Default::default()
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mut source = entry.source.clone().unwrap();
+        assert!(
+            installer::inspect_source(&client, source.clone(), &cfg, Some(&entry.name))
+                .await
+                .is_err()
+        );
+        source.verified = true; // An explicit click on the catalog's Install button.
+        let plan = installer::inspect_source(&client, source, &cfg, Some(&entry.name))
+            .await
+            .unwrap();
+        let outcome = installer::install(
+            &client,
+            plan,
+            &cfg,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(outcome.app.path.is_file());
+        assert!(outcome.app.executable);
+        assert!(outcome.app.integrated());
+        assert_eq!(outcome.app.metadata.version.as_deref(), Some("2.0"));
+        assert_eq!(
+            outcome.app.source.as_ref().unwrap().kind,
+            SourceKind::Direct
+        );
+        assert!(
+            catalog
+                .installed_ids(std::slice::from_ref(&outcome.app))
+                .contains(&entry.id)
+        );
+        assert!(desktop::references(
+            &fs::read_to_string(&outcome.app.desktop_entries[0]).unwrap(),
+            &outcome.app.path
+        ));
+        assert!(outcome.warnings.is_empty());
+    });
 }
 
 fn self_management_workflow(root: &std::path::Path) {

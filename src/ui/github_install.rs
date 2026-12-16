@@ -7,8 +7,42 @@ pub(super) struct GithubInstaller {
     pub plan: Option<Box<crate::installer::InstallPlan>>,
     pub error: Option<String>,
     pub choices: Vec<AssetChoice>,
+    pub store_entry: Option<String>,
+    pub store_name: Option<String>,
+    pub automatic: bool,
+    pub cancelled: bool,
+    source: Option<UpdateSource>,
     url: String,
     pattern: String,
+}
+impl GithubInstaller {
+    pub(super) fn for_store(entry: &crate::catalog::Entry) -> Option<Self> {
+        Some(Self {
+            busy: true,
+            store_entry: Some(entry.id.clone()),
+            store_name: Some(entry.name.clone()),
+            automatic: true,
+            url: entry.source.as_ref()?.url.clone(),
+            source: entry.source.clone(),
+            ..Default::default()
+        })
+    }
+    pub(super) fn value(&self) -> anyhow::Result<UpdateSource> {
+        let mut source = self.source.clone().unwrap_or(UpdateSource {
+            kind: SourceKind::GitHub,
+            url: String::new(),
+            verified: true,
+            asset_pattern: String::new(),
+            version: None,
+            checksum: None,
+            release_tag: None,
+            signing_fingerprint: None,
+        });
+        source.url = self.url.trim().into();
+        source.asset_pattern = self.pattern.clone();
+        source.verified = true; // An explicit install click confirms this displayed source.
+        crate::installer::normalize_source(source)
+    }
 }
 
 impl AppVault {
@@ -19,7 +53,12 @@ impl AppVault {
         let mut editor = std::mem::take(&mut self.github);
         let mut open = true;
         let mut close = false;
-        egui::Window::new("Add from GitHub")
+        let title = editor
+            .store_name
+            .as_ref()
+            .map(|name| format!("Install · {name}"))
+            .unwrap_or_else(|| "Add from GitHub".into());
+        egui::Window::new(title)
             .id(egui::Id::unique("github-install-dialog"))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .open(&mut open)
@@ -28,7 +67,7 @@ impl AppVault {
             .vscroll(true)
             .default_width(520.)
             .show(ctx, |ui| {
-                ui.label("Paste the application's official GitHub repository link.");
+                ui.label(if editor.store_entry.is_some() { "Download source from the AppImage community catalog." } else { "Paste the application's official GitHub repository link." });
                 let edited = ui.add_enabled(
                     !editor.busy,
                     egui::TextEdit::singleline(&mut editor.url)
@@ -58,9 +97,9 @@ impl AppVault {
                         }
                     });
                 }
-                let valid = crate::providers::github::repository_url(editor.url.trim()).is_ok();
+                let valid = editor.value().is_ok();
                 if !editor.url.trim().is_empty() && !valid {
-                    ui.label(RichText::new("Use a full https://github.com/owner/repository link.").small().weak());
+                    ui.label(RichText::new("Enter a valid HTTPS repository or AppImage download URL for this provider.").small().weak());
                 }
                 if theme::action(ui, "Find AppImage", ButtonKind::Secondary,
                     !editor.busy && valid && (editor.choices.is_empty() || !editor.pattern.is_empty()))
@@ -69,7 +108,9 @@ impl AppVault {
                     editor.busy = true;
                     editor.error = None;
                     editor.plan = None;
-                    self.backend.send(Command::FindGithub(editor.url.clone(), editor.pattern.clone()));
+                    if let Ok(source) = editor.value() {
+                        self.backend.send(Command::FindSource(source, editor.store_name.clone()));
+                    }
                 }
                 if let Some(plan) = &editor.plan {
                     ui.separator();
@@ -81,8 +122,8 @@ impl AppVault {
                     if let Ok(path) = plan.path() {
                         ui.label(RichText::new(path.display().to_string()).small().weak());
                     }
-                    ui.label("The download will be validated and added to your application menu. This repository is saved for future updates.");
-                    ui.label(RichText::new("Install only from a repository you trust. The application won't be launched automatically.").small().weak());
+                    ui.label("The download will be validated and added to your application menu. This source is saved for future updates.");
+                    ui.label(RichText::new("Install only from a publisher you trust. The application won't be launched automatically.").small().weak());
                     if theme::action(ui, "Install and integrate", ButtonKind::Primary, !editor.busy).clicked() {
                         editor.busy = true;
                         editor.error = None;
@@ -99,6 +140,8 @@ impl AppVault {
                         ui.label(format!("{} downloaded · {}/s", size_label(progress.downloaded), size_label(progress.bytes_per_second as u64)));
                     }
                     if theme::action(ui, "Cancel", ButtonKind::Secondary, true).clicked() {
+                        editor.cancelled = editor.store_entry.is_some();
+                        editor.automatic = false;
                         self.backend.send(Command::Cancel(crate::installer::ID.into()));
                     }
                 } else if theme::action(ui, "Close", ButtonKind::Quiet, true).clicked() {
@@ -107,6 +150,8 @@ impl AppVault {
             });
         editor.open = open && !close;
         if !open && editor.busy {
+            editor.cancelled = editor.store_entry.is_some();
+            editor.automatic = false;
             self.backend
                 .send(Command::Cancel(crate::installer::ID.into()));
         }

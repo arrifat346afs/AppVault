@@ -78,6 +78,16 @@ Release providers also recognize split AppImages named `Application.AppImage.par
 
 When a SHA-256/SHA-1 is supplied, a mismatch aborts replacement. If no checksum is available but a detached signature is published, GnuPG must validate it against a fully trusted key in your keyring or the full signing fingerprint configured for that source. Keys are never imported or fetched automatically. Configuring a fingerprint requires a detached signature even if a checksum also exists. Embedded AppImage `.sha256_sig` signatures and arbitrary signing formats are not currently verified; unsupported native update transports such as Pling are not automatically resolved.
 
+## AppImage Store
+
+Open **AppImage Store** in the sidebar to browse the [AppImage community catalog](https://appimage.github.io/) through its [JSON feed](https://appimage.github.io/feed.json). The Store is native egui: search application names, descriptions, and publishers, or filter by category. Cards show the publisher source, description, icon, and whether the application is already installed.
+
+Select **Install** to resolve a compatible release and download it into your configured Applications folder. Downloads run in the background with progress, speed, and cancellation, validate the AppImage format and architecture, check available checksums/signatures, and create a desktop launcher. Applications are not launched automatically. The displayed source is confirmed by your Install click and saved for future updates; GitHub release links are followed dynamically rather than requiring a new URL each time. If several application variants cannot be distinguished, a centered dialog offers filenames to choose, without asking for a pattern. Existing files are never overwritten; installed applications are updated from the library instead.
+
+The catalog provides publisher links rather than hosting the downloads. Automatic installation supports explicit GitHub repositories, GitLab projects, and HTTPS AppImage downloads, including endpoints exposing a download filename through redirects or headers. Catalog entries can be stale or lack a compatible AppImage; those failures are reported, and entries without an installable link retain a **Catalog page** action. AppVault does not guess repositories from names, run installation scripts, build upstream source code, or substitute other package formats.
+
+Catalog access starts when you first open the Store. Cached results are displayed immediately, refreshed after 24 hours or with **Refresh**, and retained if the network is unavailable. Search and category filtering work on the cached data. Only visible cards request icons; icon requests are bounded to four concurrent downloads with eight pending UI requests and 128 resident textures. Catalog JSON is limited to 16 MiB and icons to 8 MiB before bounded rasterization. **Settings → Clear metadata and icon cache** clears Store caches too.
+
 ## Install an application from GitHub
 
 1. Select **Add from GitHub** above the library and paste the application's official repository URL, such as `https://github.com/owner/repository`.
@@ -97,7 +107,7 @@ For a one-time setup that keeps following new releases, enter a GitHub repositor
 
 Cards and list rows show **Update** only when a newer release is available. Up-to-date applications have no download or update button. When installed or offered versions are unknown, open **Configure update source → Save and download…** for an explicit manual download. This does not mark an update as newer or enable automatic installation. Nothing is launched automatically after the download. Use **Configure update source** in details to change or remove a saved source later.
 
-The sidebar contains **All Applications**, **Updates Available**, and **Settings**. Applications without a desktop launcher show an **Integrate** button directly on their card or list row. Integration and source setup are handled alongside each application rather than in separate sidebar pages.
+The sidebar contains **All Applications**, **Updates Available**, **AppImage Store**, and **Settings**. Applications without a desktop launcher show an **Integrate** button directly on their card or list row. Integration and source setup are handled alongside each application rather than in separate sidebar pages.
 
 ## File and desktop-entry safety
 
@@ -134,6 +144,8 @@ Files use the XDG conventions:
 | `$XDG_DATA_HOME/appvault/integrations.json` | Desktop-entry ownership hashes |
 | `$XDG_DATA_HOME/appvault/locks/` | Per-application operation locks |
 | `$XDG_CACHE_HOME/appvault/icons/` | Rasterized icon cache |
+| `$XDG_CACHE_HOME/appvault/store/catalog.json` | Cached community catalog and refresh timestamp |
+| `$XDG_CACHE_HOME/appvault/store/icons/` | Bounded PNG rasterizations of catalog icons |
 | `$XDG_DATA_HOME/applications/` | Generated desktop entries |
 | `$XDG_DATA_HOME/appvault/self-installation.json` | Registered AppVault AppImage path, content hash and self-update state |
 | `$XDG_DATA_HOME/appvault/self-update-pending.json` | Verified replacement identity for recovery after an interrupted self-update |
@@ -152,7 +164,8 @@ State uses small, atomically replaced JSON documents rather than a database runt
 | `desktop` | XDG entry indexing, executable matching, sanitized integration and ownership tracking |
 | `providers` | Extensible `UpdateProvider` trait; GitHub, GitLab, zsync, AppStream and manual/direct resolution |
 | `updater` | HTTPS streaming, integrity checks, cancellation, locks, backups, atomic replacement and rollback |
-| `installer` | GitHub repository inspection, compatible release preview, safe new AppImage installation and explicit desktop integration |
+| `installer` | GitHub/GitLab and direct-source inspection, compatible release preview, safe new AppImage installation and explicit desktop integration |
+| `catalog` | Community feed parsing, publisher-source selection, search and installed-source indices, disk cache, bounded icon fetching |
 | `self_manage` | First-launch AppImage installation, stable AppVault launcher, built-in release source and self-update registration |
 | `storage`, `config` | Versioned atomic persistence, XDG paths and validated preferences |
 | `launcher` | Direct process spawning and desktop folder/URL opening without shell evaluation |

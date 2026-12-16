@@ -1,5 +1,6 @@
 mod branding;
 mod github_install;
+mod store;
 mod theme;
 
 pub use branding::icon_data;
@@ -23,6 +24,7 @@ const ACCENT: Color32 = Color32::from_rgb(64, 184, 145);
 enum Page {
     All,
     Updates,
+    Store,
     Settings,
 }
 impl Page {
@@ -30,6 +32,7 @@ impl Page {
         match self {
             Self::All => "All Applications",
             Self::Updates => "Updates Available",
+            Self::Store => "AppImage Store",
             Self::Settings => "Settings",
         }
     }
@@ -169,6 +172,7 @@ pub struct AppVault {
     self_dialog: Option<SelfTask>,
     self_prompt_seen: bool,
     github: github_install::GithubInstaller,
+    store: store::Store,
 }
 impl AppVault {
     pub fn new(cc: &eframe::CreationContext<'_>, config: Config) -> anyhow::Result<Self> {
@@ -204,6 +208,7 @@ impl AppVault {
             self_dialog: None,
             self_prompt_seen: false,
             github: github_install::GithubInstaller::default(),
+            store: store::Store::default(),
         };
         this.theme(&cc.egui_ctx);
         #[cfg(feature = "ui-smoke")]
@@ -230,15 +235,44 @@ impl AppVault {
     fn events(&mut self, ctx: &egui::Context) {
         while let Ok(e) = self.backend.rx.try_recv() {
             match e {
+                Event::Catalog(result, refreshing) => {
+                    self.store.loading = refreshing;
+                    match result {
+                        Ok(catalog) => self.store.set_catalog(*catalog, &self.apps),
+                        Err(error) => {
+                            self.store.error = Some(if self.store.catalog.is_some() {
+                                format!(
+                                    "Could not refresh the catalog. Showing cached results. {error}"
+                                )
+                            } else {
+                                format!("Could not load the AppImage catalog: {error}")
+                            });
+                        }
+                    }
+                }
+                Event::CatalogIcon(id, result) => self.store.receive_icon(ctx, id, result),
                 Event::GithubResult(result) => {
+                    if self.github.cancelled {
+                        self.github = github_install::GithubInstaller::default();
+                        continue;
+                    }
                     self.github.busy = false;
                     match result {
                         Ok(plan) => {
+                            if self.github.automatic {
+                                self.github.automatic = false;
+                                self.github.busy = true;
+                                self.backend.send(Command::InstallGithub(plan.clone()));
+                            }
                             self.github.plan = Some(plan);
                             self.github.error = None;
                             self.github.choices.clear();
                         }
                         Err(error) => {
+                            self.github.automatic = false;
+                            if self.github.store_entry.is_some() {
+                                self.github.open = true;
+                            }
                             self.github.plan = None;
                             self.github.error = Some(error.message);
                             self.github.choices = error.choices;
@@ -248,9 +282,12 @@ impl AppVault {
                 Event::GithubInstalled(success) => {
                     self.github.busy = false;
                     if success {
+                        let from_store = self.github.store_entry.is_some();
                         self.github = github_install::GithubInstaller::default();
-                        self.page = Page::All;
-                        self.search.clear();
+                        if !from_store {
+                            self.page = Page::All;
+                            self.search.clear();
+                        }
                     }
                 }
                 Event::SelfBusy(busy) => self.self_busy = busy,
@@ -278,6 +315,7 @@ impl AppVault {
                         }
                     }
                     self.apps = apps;
+                    self.store.refresh_installed(&self.apps);
                     self.textures
                         .retain(|id, _| self.apps.iter().any(|a| &a.id == id));
                     self.requested
@@ -355,6 +393,21 @@ impl AppVault {
                     let r = theme::navigation(ui, p.label(), Some(count), self.page == p);
                     if r.clicked() {
                         self.page = p;
+                    }
+                }
+                ui.add_space(8.);
+                if theme::navigation(ui, Page::Store.label(), None, self.page == Page::Store)
+                    .clicked()
+                {
+                    self.page = Page::Store;
+                    if !self.store.loading
+                        && self.store.catalog.as_ref().is_none_or(|catalog| {
+                            crate::updater::now().saturating_sub(catalog.fetched_at)
+                                >= crate::catalog::MAX_AGE
+                        })
+                    {
+                        self.store.loading = true;
+                        self.backend.send(Command::LoadCatalog(false));
                     }
                 }
                 ui.add_space(24.);
@@ -1479,7 +1532,7 @@ impl eframe::App for AppVault {
             .as_ref()
             .and_then(|id| self.apps.iter().find(|a| &a.id == id))
             .cloned();
-        let mut details_open = selected.is_some() && self.page != Page::Settings;
+        let mut details_open = selected.is_some() && matches!(self.page, Page::All | Page::Updates);
         egui::Panel::right("application-details")
             .default_size(340.)
             .size_range(300. ..=440.)
@@ -1494,12 +1547,10 @@ impl eframe::App for AppVault {
                     .fill(ui.visuals().panel_fill)
                     .inner_margin(28),
             )
-            .show(ui, |ui| {
-                if self.page == Page::Settings {
-                    self.settings(ui);
-                } else {
-                    self.library(ui);
-                }
+            .show(ui, |ui| match self.page {
+                Page::Settings => self.settings(ui),
+                Page::Store => self.store_page(ui),
+                _ => self.library(ui),
             });
         if !details_open {
             self.selected = None;

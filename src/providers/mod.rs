@@ -1,7 +1,7 @@
 //! Update providers resolve releases; they never install or execute anything.
 pub mod appstream;
 mod assets;
-mod direct;
+pub(crate) mod direct;
 pub mod github;
 mod github_web;
 pub mod gitlab;
