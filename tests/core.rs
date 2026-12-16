@@ -82,6 +82,7 @@ fn upgrades_cached_missing_versions_and_preserves_managed_versions_on_refresh() 
     let path = tmp.path().join("TuxScale-2.0.3-x86_64.AppImage");
     fixture(&path, None, 62);
     let mut cached = record(&path);
+    cached.source = Some(source());
     cached.metadata.version = None; // A record saved by the previous metadata reader.
     cached.metadata.version_from_filename = false;
     cached.update_state = UpdateState::UnknownVersion;
