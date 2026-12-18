@@ -288,6 +288,12 @@ impl AppVault {
                         if theme::action(ui, "Details", ButtonKind::Quiet, true).clicked() {
                             details = true;
                         }
+                        let link = entry.source.as_ref().map_or(&entry.page, |source| &source.url);
+                        if theme::action(ui, "Open link", ButtonKind::Quiet, true)
+                            .on_hover_text(format!("Open {link} in your default browser")).clicked()
+                        {
+                            self.backend.send(Command::OpenUrl(link.clone()));
+                        }
                     });
                 }
             });
