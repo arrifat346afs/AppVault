@@ -25,6 +25,8 @@ pub struct Entry {
     pub license: Option<String>,
     pub page: String,
     pub icon: Option<String>,
+    #[serde(default)]
+    pub screenshots: Vec<String>,
     pub source: Option<UpdateSource>,
     #[serde(skip)]
     search: String,
@@ -52,6 +54,12 @@ impl Catalog {
         for (index, entry) in self.entries.iter_mut().enumerate() {
             // Repair catalog caches created before relative icons used /database/.
             entry.icon = entry.icon.as_deref().and_then(|url| icon_url(url).ok());
+            entry.screenshots = entry
+                .screenshots
+                .iter()
+                .take(4)
+                .filter_map(|url| icon_url(url).ok())
+                .collect();
             entry.search = format!(
                 "{} {} {} {}",
                 entry.name,
@@ -303,6 +311,13 @@ pub fn parse(data: &[u8], fetched_at: u64) -> Result<Catalog> {
             license,
             page: page.to_string(),
             icon,
+            screenshots: item["screenshots"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(4)
+                .filter_map(|v| v.as_str().and_then(|s| icon_url(s).ok()))
+                .collect(),
             source: install_source(item),
             search: String::new(),
         });
@@ -313,7 +328,7 @@ pub fn parse(data: &[u8], fetched_at: u64) -> Result<Catalog> {
     );
     entries.sort_by_key(|e| e.name.to_lowercase());
     let mut catalog = Catalog {
-        schema: 1,
+        schema: 2,
         fetched_at,
         entries,
         warning: None,
@@ -342,9 +357,12 @@ pub fn read_cache(path: &Path) -> Result<Option<Catalog>> {
     ensure!(data.len() <= MAX_BYTES, "Catalog cache exceeds size limit");
     let mut catalog: Catalog = serde_json::from_slice(&data)?;
     ensure!(
-        catalog.schema == 1 && catalog.entries.len() <= 20_000,
+        matches!(catalog.schema, 1 | 2) && catalog.entries.len() <= 20_000,
         "Unsupported catalog cache"
     );
+    if catalog.schema == 1 {
+        catalog.fetched_at = 0; // Refresh old caches to obtain screenshot metadata.
+    }
     catalog.reindex();
     Ok(Some(catalog))
 }
@@ -381,6 +399,22 @@ pub async fn load_icon(client: &reqwest::Client, url: &str) -> Result<(Vec<u8>, 
     })
     .await?
 }
+pub async fn load_screenshot(client: &reqwest::Client, url: &str) -> Result<(Vec<u8>, [usize; 2])> {
+    let url = icon_url(url)?;
+    let data = crate::providers::bytes(client, &url, 8 * 1024 * 1024).await?;
+    tokio::task::spawn_blocking(move || decode_screenshot(&data)).await?
+}
+fn decode_screenshot(data: &[u8]) -> Result<(Vec<u8>, [usize; 2])> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode()?.thumbnail(1024, 768).to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    Ok((image.into_raw(), size))
+}
 fn cache_icon(path: &Path, png: &[u8]) -> Result<()> {
     let parent = path.parent().context("Missing icon cache directory")?;
     fs::create_dir_all(parent)?;
@@ -408,4 +442,25 @@ fn decode_icon(data: &[u8]) -> Result<(Vec<u8>, [usize; 2])> {
     let image = reader.decode()?.to_rgba8();
     let size = [image.width() as usize, image.height() as usize];
     Ok((image.into_raw(), size))
+}
+
+#[cfg(test)]
+mod screenshot_tests {
+    use super::*;
+
+    #[test]
+    fn screenshots_preserve_aspect_ratio_and_reject_oversized_or_malformed_images() {
+        let png = |width, height| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgba8(width, height)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            bytes.into_inner()
+        };
+        let (bytes, size) = decode_screenshot(&png(2048, 1024)).unwrap();
+        assert_eq!(size, [1024, 512]);
+        assert_eq!(bytes.len(), 1024 * 512 * 4);
+        assert!(decode_screenshot(&png(4097, 1)).is_err());
+        assert!(decode_screenshot(b"not an image").is_err());
+    }
 }

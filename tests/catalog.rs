@@ -84,6 +84,42 @@ fn parses_real_catalog_shapes_without_inventing_sources_or_executing_html() {
 }
 
 #[test]
+fn screenshots_are_bounded_catalog_urls_and_old_caches_remain_readable() {
+    let data = serde_json::to_vec(&serde_json::json!({"version":1,"items":[
+        {"name":"Gallery","screenshots":["Gallery/screenshot.png", "http://appimage.github.io/unsafe.png", "https://other.example/image.png", "Gallery/second.png", "Gallery/ignored.png"]},
+        {"name":"No Images","screenshots":null}
+    ]})).unwrap();
+    let catalog = catalog::parse(&data, 123).unwrap();
+    assert_eq!(
+        catalog.entries[0].screenshots,
+        vec![
+            "https://appimage.github.io/database/Gallery/screenshot.png",
+            "https://appimage.github.io/database/Gallery/second.png",
+        ]
+    );
+    assert!(catalog.entries[1].screenshots.is_empty());
+    let mut legacy = serde_json::to_value(&catalog).unwrap();
+    legacy["schema"] = 1.into();
+    for entry in legacy["entries"].as_array_mut().unwrap() {
+        entry.as_object_mut().unwrap().remove("screenshots");
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("catalog.json");
+    storage::atomic_json(&path, &legacy).unwrap();
+    let restored = catalog::read_cache(&path).unwrap().unwrap();
+    assert_eq!(restored.fetched_at, 0);
+    assert_eq!(restored.entries.len(), 2);
+    assert!(restored.entries.iter().all(|e| e.screenshots.is_empty()));
+    storage::atomic_json(&path, &catalog).unwrap();
+    let restored = catalog::read_cache(&path).unwrap().unwrap();
+    assert_eq!(restored.fetched_at, 123);
+    assert_eq!(
+        restored.entries[0].screenshots,
+        catalog.entries[0].screenshots
+    );
+}
+
+#[test]
 fn resolves_feed_icons_from_the_database_and_repairs_old_absolute_urls() {
     let relative = "007-NightFire-Remastered/icons/256x256/nightfire-launcher.png";
     let expected = format!("https://appimage.github.io/database/{relative}");

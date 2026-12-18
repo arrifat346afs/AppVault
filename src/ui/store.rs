@@ -16,14 +16,52 @@ pub(super) struct Store {
     requested: HashSet<String>,
     pending: HashSet<String>,
     failures: HashMap<String, IconFailure>,
+    selected: Option<crate::catalog::Entry>,
+    screenshot_index: usize,
+    screenshot: Option<(String, Result<egui::TextureHandle, String>)>,
+    screenshot_pending: HashSet<String>,
 }
 struct IconFailure {
     attempts: u8,
     retry_at: Instant,
 }
 impl Store {
+    pub(super) fn receive_screenshot(
+        &mut self,
+        ctx: &egui::Context,
+        url: String,
+        result: Result<(Vec<u8>, [usize; 2]), String>,
+    ) {
+        self.screenshot_pending.remove(&url);
+        if self
+            .selected
+            .as_ref()
+            .and_then(|entry| entry.screenshots.get(self.screenshot_index))
+            != Some(&url)
+        {
+            return;
+        }
+        self.screenshot = Some((
+            url,
+            result.map(|(bytes, size)| {
+                ctx.load_texture(
+                    "store-screenshot",
+                    egui::ColorImage::from_rgba_unmultiplied(size, &bytes),
+                    egui::TextureOptions::LINEAR,
+                )
+            }),
+        ));
+    }
     pub(super) fn set_catalog(&mut self, catalog: crate::catalog::Catalog, apps: &[AppRecord]) {
         self.error = catalog.warning.clone();
+        if let Some(selected) = &mut self.selected
+            && let Some(updated) = catalog.entries.iter().find(|entry| entry.id == selected.id)
+        {
+            *selected = updated.clone();
+            self.screenshot_index = self
+                .screenshot_index
+                .min(selected.screenshots.len().saturating_sub(1));
+        }
         self.categories = catalog.categories();
         if !self.categories.contains(&self.category) {
             self.category.clear();
@@ -191,6 +229,8 @@ impl AppVault {
     }
     fn store_card(&mut self, ui: &mut egui::Ui, entry: &crate::catalog::Entry, width: f32) {
         let palette = theme::Palette::of(ui);
+        let mut details = false;
+        let response = ui.scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
         egui::Frame::new().fill(palette.surface).stroke(Stroke::new(1., palette.border)).corner_radius(12).inner_margin(16)
             .show(ui, |ui| {
                 ui.set_width((width - 34.).max(100.));
@@ -245,12 +285,130 @@ impl AppVault {
                         {
                             self.begin_store_install(entry);
                         }
-                        if theme::action(ui, "Catalog page", ButtonKind::Quiet, true).clicked() {
-                            self.backend.send(Command::OpenUrl(entry.page.clone()));
+                        if theme::action(ui, "Details", ButtonKind::Quiet, true).clicked() {
+                            details = true;
                         }
                     });
                 }
             });
+        }).response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                format!("View details for {}", entry.name),
+            )
+        });
+        if details || response.clicked() {
+            self.store.selected = Some(entry.clone());
+            self.store.screenshot_index = 0;
+            self.store.screenshot = None;
+        }
+    }
+    pub(super) fn store_details(&mut self, ctx: &egui::Context) {
+        let Some(entry) = self.store.selected.clone() else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new(format!("About {}", entry.name))
+            .id(egui::Id::unique("store-details"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .open(&mut open).collapsible(false).resizable(false)
+            .default_width(640.).vscroll(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    self.store_icon(ui, &entry);
+                    ui.vertical(|ui| {
+                        ui.heading(&entry.name);
+                        if !entry.author.is_empty() {
+                            ui.label(RichText::new(&entry.author).weak());
+                        }
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if self.store.installed.contains(&entry.id) {
+                        theme::action(ui, "Installed", ButtonKind::Secondary, false);
+                    } else if theme::action(ui, "Install", ButtonKind::Primary, entry.source.is_some() && !self.github.busy).clicked() {
+                        self.begin_store_install(&entry);
+                    }
+                    if theme::action(ui, "Catalog page", ButtonKind::Quiet, true).clicked() {
+                        self.backend.send(Command::OpenUrl(entry.page.clone()));
+                    }
+                });
+                if self.github.store_entry.as_deref() == Some(&entry.id) {
+                    if self.github.busy {
+                        if let Some(progress) = self.progress.get(crate::installer::ID) {
+                            let fraction = progress.total.filter(|n| *n > 0).map_or(0., |n| progress.downloaded as f32 / n as f32);
+                            ui.add(egui::ProgressBar::new(fraction).animate(self.config.animations).text(&progress.phase));
+                        } else {
+                            ui.horizontal(|ui| { ui.spinner(); ui.label("Finding AppImage…"); });
+                        }
+                        if theme::action(ui, "Cancel installation", ButtonKind::Secondary, true).clicked() {
+                            self.github.automatic = false;
+                            self.github.cancelled = true;
+                            self.backend.send(Command::Cancel(crate::installer::ID.into()));
+                        }
+                    }
+                    if let Some(error) = &self.github.error {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                }
+                if entry.source.is_none() {
+                    ui.label("No automatic install source is available. See the catalog page for publisher links.");
+                }
+                ui.add_space(8.);
+                ui.label(if entry.description.is_empty() { "No description available." } else { &entry.description });
+                if !entry.categories.is_empty() {
+                    ui.label(RichText::new(entry.categories.iter().map(|c| category_label(c)).collect::<Vec<_>>().join(" · ")).weak());
+                }
+                detail(ui, "License", entry.license.as_deref());
+                if let Some(source) = &entry.source {
+                    detail(ui, "Download source", Some(&source.url));
+                    ui.label(RichText::new("Publisher source from the community catalog. Install downloads and validates the AppImage and creates its desktop launcher.").small().weak());
+                }
+                ui.add_space(12.);
+                ui.label(RichText::new("Screenshots").strong());
+                if entry.screenshots.is_empty() {
+                    ui.label(RichText::new("No screenshots provided by the catalog.").weak());
+                } else {
+                    if entry.screenshots.len() > 1 {
+                        ui.horizontal(|ui| {
+                            if theme::action(ui, "Previous", ButtonKind::Quiet, self.store.screenshot_index > 0).clicked() {
+                                self.store.screenshot_index -= 1;
+                            }
+                            ui.label(format!("{} / {}", self.store.screenshot_index + 1, entry.screenshots.len()));
+                            if theme::action(ui, "Next", ButtonKind::Quiet, self.store.screenshot_index + 1 < entry.screenshots.len()).clicked() {
+                                self.store.screenshot_index += 1;
+                            }
+                        });
+                    }
+                    let url = &entry.screenshots[self.store.screenshot_index];
+                    if self.store.screenshot.as_ref().is_some_and(|(loaded, _)| loaded != url) {
+                        self.store.screenshot = None;
+                    }
+                    match &self.store.screenshot {
+                        Some((_, Ok(texture))) => {
+                            ui.add(egui::Image::new(texture).max_size(Vec2::new(ui.available_width(), 360.)).alt_text(format!("Screenshot of {}", entry.name)));
+                        }
+                        Some((_, Err(error))) => {
+                            ui.label("Screenshot unavailable.").on_hover_text(error);
+                            if theme::action(ui, "Retry screenshot", ButtonKind::Secondary, true).clicked() {
+                                self.store.screenshot = None;
+                            }
+                        }
+                        None => {
+                            ui.horizontal(|ui| { ui.spinner(); ui.label("Loading screenshot…"); });
+                            if self.store.screenshot_pending.len() < 2 && self.store.screenshot_pending.insert(url.clone()) {
+                                self.backend.send(Command::CatalogScreenshot(url.clone()));
+                            }
+                        }
+                    }
+                }
+            });
+        if !open {
+            self.store.selected = None;
+            self.store.screenshot = None;
+        }
     }
     fn begin_store_install(&mut self, entry: &crate::catalog::Entry) {
         if let Some(editor) = github_install::GithubInstaller::for_store(entry) {
@@ -325,5 +483,37 @@ fn category_label(category: &str) -> &str {
         "Utility" => "Utilities",
         "System" => "System tools",
         _ => category,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_responses_from_previous_selections_are_ignored() {
+        let catalog = crate::catalog::parse(br#"{"version":1,"items":[{"name":"Example","screenshots":["Example/screenshot.png"]}]}"#, 1).unwrap();
+        let entry = catalog.entries[0].clone();
+        let url = entry.screenshots[0].clone();
+        let mut store = Store {
+            selected: Some(entry),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        store.screenshot_pending.insert("old.png".into());
+        store.receive_screenshot(&ctx, "old.png".into(), Err("old failure".into()));
+        assert!(store.screenshot.is_none());
+        assert!(store.screenshot_pending.is_empty());
+        store.receive_screenshot(&ctx, url.clone(), Err("unavailable".into()));
+        assert!(
+            matches!(&store.screenshot, Some((loaded, Err(error))) if loaded == &url && error == "unavailable")
+        );
+        store.screenshot_index = 3;
+        store.set_catalog(catalog, &[]);
+        assert_eq!(store.screenshot_index, 0);
+        store.selected = None;
+        store.screenshot = None;
+        store.receive_screenshot(&ctx, url, Err("late response".into()));
+        assert!(store.screenshot.is_none());
     }
 }

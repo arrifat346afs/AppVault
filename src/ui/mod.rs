@@ -251,6 +251,9 @@ impl AppVault {
                     }
                 }
                 Event::CatalogIcon(id, result) => self.store.receive_icon(ctx, id, result),
+                Event::CatalogScreenshot(url, result) => {
+                    self.store.receive_screenshot(ctx, url, result)
+                }
                 Event::GithubResult(result) => {
                     if self.github.cancelled {
                         self.github = github_install::GithubInstaller::default();
@@ -1400,6 +1403,7 @@ impl AppVault {
         }
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
+        self.store_details(ctx);
         self.github_install_dialog(ctx);
         self.self_install_dialog(ctx);
         if let Some(mut source) = self.source.take() {

@@ -43,6 +43,7 @@ pub enum Command {
     InstallGithub(Box<crate::installer::InstallPlan>),
     LoadCatalog(bool),
     CatalogIcon(String, String),
+    CatalogScreenshot(String),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelfTask {
@@ -66,6 +67,7 @@ pub enum Event {
     GithubInstalled(bool),
     Catalog(Result<Box<crate::catalog::Catalog>, String>, bool),
     CatalogIcon(String, Result<(Vec<u8>, [usize; 2]), String>),
+    CatalogScreenshot(String, Result<(Vec<u8>, [usize; 2]), String>),
 }
 pub struct GithubError {
     pub message: String,
@@ -80,6 +82,7 @@ enum Done {
     GithubInstall(Result<Box<crate::installer::InstallOutcome>>),
     Catalog(Result<Box<crate::catalog::Catalog>>, bool),
     CatalogIcon(String, Result<(Vec<u8>, [usize; 2])>),
+    CatalogScreenshot(String, Result<(Vec<u8>, [usize; 2])>),
 }
 
 #[derive(Clone)]
@@ -238,6 +241,12 @@ fn coordinate(
                 Done::CatalogIcon(id, result) => {
                     catalog_icons.remove(&id);
                     emit.send(Event::CatalogIcon(id, result.map_err(|e| format!("{e:#}"))));
+                }
+                Done::CatalogScreenshot(url, result) => {
+                    emit.send(Event::CatalogScreenshot(
+                        url,
+                        result.map_err(|e| format!("{e:#}")),
+                    ));
                 }
                 Done::GithubProbe(result) => {
                     busy.remove(crate::installer::ID);
@@ -615,6 +624,19 @@ fn coordinate(
                     }
                     .await;
                     let _ = tx.send(Done::CatalogIcon(id, result));
+                });
+            }
+            Command::CatalogScreenshot(url) => {
+                let tx = done_tx.clone();
+                let http = client.clone();
+                let limit = icon_limit.clone();
+                rt.spawn(async move {
+                    let result = async {
+                        let _permit = limit.acquire().await?;
+                        crate::catalog::load_screenshot(&http, &url).await
+                    }
+                    .await;
+                    let _ = tx.send(Done::CatalogScreenshot(url, result));
                 });
             }
             Command::FindSource(source, name) => {
