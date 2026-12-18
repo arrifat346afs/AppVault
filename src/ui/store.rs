@@ -310,11 +310,15 @@ impl AppVault {
             return;
         };
         let mut open = true;
-        egui::Window::new(format!("About {}", entry.name))
+        let size = details_size(ctx.content_rect().size());
+        egui::Window::new("Application details")
             .id(egui::Id::unique("store-details"))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .open(&mut open).collapsible(false).resizable(false)
-            .default_width(640.).vscroll(true)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .frame(egui::Frame::window(&ctx.style()).inner_margin(20))
+            .fixed_size(size)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     self.store_icon(ui, &entry);
@@ -335,79 +339,133 @@ impl AppVault {
                         self.backend.send(Command::OpenUrl(entry.page.clone()));
                     }
                 });
-                if self.github.store_entry.as_deref() == Some(&entry.id) {
-                    if self.github.busy {
-                        if let Some(progress) = self.progress.get(crate::installer::ID) {
-                            let fraction = progress.total.filter(|n| *n > 0).map_or(0., |n| progress.downloaded as f32 / n as f32);
-                            ui.add(egui::ProgressBar::new(fraction).animate(self.config.animations).text(&progress.phase));
-                        } else {
-                            ui.horizontal(|ui| { ui.spinner(); ui.label("Finding AppImage…"); });
-                        }
-                        if theme::action(ui, "Cancel installation", ButtonKind::Secondary, true).clicked() {
-                            self.github.automatic = false;
-                            self.github.cancelled = true;
-                            self.backend.send(Command::Cancel(crate::installer::ID.into()));
-                        }
-                    }
-                    if let Some(error) = &self.github.error {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
-                    }
-                }
-                if entry.source.is_none() {
-                    ui.label("No automatic install source is available. See the catalog page for publisher links.");
-                }
                 ui.add_space(8.);
-                ui.label(if entry.description.is_empty() { "No description available." } else { &entry.description });
-                if !entry.categories.is_empty() {
-                    ui.label(RichText::new(entry.categories.iter().map(|c| category_label(c)).collect::<Vec<_>>().join(" · ")).weak());
-                }
-                detail(ui, "License", entry.license.as_deref());
-                if let Some(source) = &entry.source {
-                    detail(ui, "Download source", Some(&source.url));
-                    ui.label(RichText::new("Publisher source from the community catalog. Install downloads and validates the AppImage and creates its desktop launcher.").small().weak());
-                }
-                ui.add_space(12.);
-                ui.label(RichText::new("Screenshots").strong());
-                if entry.screenshots.is_empty() {
-                    ui.label(RichText::new("No screenshots provided by the catalog.").weak());
-                } else {
-                    if entry.screenshots.len() > 1 {
-                        ui.horizontal(|ui| {
-                            if theme::action(ui, "Previous", ButtonKind::Quiet, self.store.screenshot_index > 0).clicked() {
-                                self.store.screenshot_index -= 1;
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(("store-details-body", &entry.id))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.github.store_entry.as_deref() == Some(&entry.id) {
+                            if self.github.busy {
+                                if let Some(progress) = self.progress.get(crate::installer::ID) {
+                                    let fraction = progress.total.filter(|n| *n > 0).map_or(0., |n| progress.downloaded as f32 / n as f32);
+                                    ui.add(egui::ProgressBar::new(fraction).animate(self.config.animations).text(&progress.phase));
+                                } else {
+                                    ui.horizontal(|ui| { ui.spinner(); ui.label("Finding AppImage…"); });
+                                }
+                                if theme::action(ui, "Cancel installation", ButtonKind::Secondary, true).clicked() {
+                                    self.github.automatic = false;
+                                    self.github.cancelled = true;
+                                    self.backend.send(Command::Cancel(crate::installer::ID.into()));
+                                }
                             }
-                            ui.label(format!("{} / {}", self.store.screenshot_index + 1, entry.screenshots.len()));
-                            if theme::action(ui, "Next", ButtonKind::Quiet, self.store.screenshot_index + 1 < entry.screenshots.len()).clicked() {
-                                self.store.screenshot_index += 1;
-                            }
-                        });
-                    }
-                    let url = &entry.screenshots[self.store.screenshot_index];
-                    if self.store.screenshot.as_ref().is_some_and(|(loaded, _)| loaded != url) {
-                        self.store.screenshot = None;
-                    }
-                    match &self.store.screenshot {
-                        Some((_, Ok(texture))) => {
-                            ui.add(egui::Image::new(texture).max_size(Vec2::new(ui.available_width(), 360.)).alt_text(format!("Screenshot of {}", entry.name)));
-                        }
-                        Some((_, Err(error))) => {
-                            ui.label("Screenshot unavailable.").on_hover_text(error);
-                            if theme::action(ui, "Retry screenshot", ButtonKind::Secondary, true).clicked() {
-                                self.store.screenshot = None;
+                            if let Some(error) = &self.github.error {
+                                ui.colored_label(ui.visuals().error_fg_color, error);
                             }
                         }
-                        None => {
-                            ui.horizontal(|ui| { ui.spinner(); ui.label("Loading screenshot…"); });
-                            if self.store.screenshot_pending.len() < 2 && self.store.screenshot_pending.insert(url.clone()) {
-                                self.backend.send(Command::CatalogScreenshot(url.clone()));
-                            }
+                        let palette = theme::Palette::of(ui);
+                        egui::Frame::new()
+                            .fill(palette.input)
+                            .corner_radius(10)
+                            .inner_margin(16)
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                self.store_screenshots(ui, &entry, (size.y * 0.42).min(360.));
+                            });
+                        ui.add_space(12.);
+                        ui.label(RichText::new("About this application").size(18.).strong());
+                        if entry.source.is_none() {
+                            ui.label("No automatic install source is available. See the catalog page for publisher links.");
                         }
-                    }
-                }
+                        ui.add_space(8.);
+                        ui.label(if entry.description.is_empty() { "No description available." } else { &entry.description });
+                        if !entry.categories.is_empty() {
+                            ui.label(RichText::new(entry.categories.iter().map(|c| category_label(c)).collect::<Vec<_>>().join(" · ")).weak());
+                        }
+                        detail(ui, "License", entry.license.as_deref());
+                        if let Some(source) = &entry.source {
+                            detail(ui, "Download source", Some(&source.url));
+                            ui.label(RichText::new("Publisher source from the community catalog. Install downloads and validates the AppImage and creates its desktop launcher.").small().weak());
+                        }
+                    });
             });
         if !open {
             self.store.selected = None;
             self.store.screenshot = None;
+        }
+    }
+    fn store_screenshots(&mut self, ui: &mut egui::Ui, entry: &crate::catalog::Entry, height: f32) {
+        ui.label(RichText::new("Screenshots").strong());
+        if entry.screenshots.is_empty() {
+            ui.label(RichText::new("No screenshots provided by the catalog.").weak());
+        } else {
+            if entry.screenshots.len() > 1 {
+                ui.horizontal(|ui| {
+                    if theme::action(
+                        ui,
+                        "Previous",
+                        ButtonKind::Quiet,
+                        self.store.screenshot_index > 0,
+                    )
+                    .clicked()
+                    {
+                        self.store.screenshot_index -= 1;
+                    }
+                    ui.label(format!(
+                        "{} / {}",
+                        self.store.screenshot_index + 1,
+                        entry.screenshots.len()
+                    ));
+                    if theme::action(
+                        ui,
+                        "Next",
+                        ButtonKind::Quiet,
+                        self.store.screenshot_index + 1 < entry.screenshots.len(),
+                    )
+                    .clicked()
+                    {
+                        self.store.screenshot_index += 1;
+                    }
+                });
+            }
+            let url = &entry.screenshots[self.store.screenshot_index];
+            if self
+                .store
+                .screenshot
+                .as_ref()
+                .is_some_and(|(loaded, _)| loaded != url)
+            {
+                self.store.screenshot = None;
+            }
+            match &self.store.screenshot {
+                Some((_, Ok(texture))) => {
+                    ui.vertical_centered(|ui| {
+                        ui.add(
+                            egui::Image::new(texture)
+                                .fit_to_exact_size(Vec2::new(ui.available_width(), height))
+                                .alt_text(format!("Screenshot of {}", entry.name)),
+                        );
+                    });
+                }
+                Some((_, Err(error))) => {
+                    ui.label("Screenshot unavailable.").on_hover_text(error);
+                    if theme::action(ui, "Retry screenshot", ButtonKind::Secondary, true).clicked()
+                    {
+                        self.store.screenshot = None;
+                    }
+                }
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Loading screenshot…");
+                    });
+                    if self.store.screenshot_pending.len() < 2
+                        && self.store.screenshot_pending.insert(url.clone())
+                    {
+                        self.backend.send(Command::CatalogScreenshot(url.clone()));
+                    }
+                }
+            }
         }
     }
     fn begin_store_install(&mut self, entry: &crate::catalog::Entry) {
@@ -471,6 +529,12 @@ impl AppVault {
         );
     }
 }
+fn details_size(available: Vec2) -> Vec2 {
+    Vec2::new(
+        (available.x - 80.).clamp(0., 960.),
+        (available.y - 80.).clamp(0., 800.),
+    )
+}
 fn category_label(category: &str) -> &str {
     match category {
         "" => "All categories",
@@ -489,6 +553,17 @@ fn category_label(category: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn details_window_uses_more_space_and_fits_small_viewports() {
+        assert_eq!(details_size(Vec2::new(1292., 1240.)), Vec2::new(960., 800.));
+        assert_eq!(details_size(Vec2::new(860., 580.)), Vec2::new(780., 500.));
+        for available in [Vec2::ZERO, Vec2::new(640., 480.), Vec2::new(1920., 1080.)] {
+            let size = details_size(available);
+            assert!(size.x >= 0. && size.x <= available.x);
+            assert!(size.y >= 0. && size.y <= available.y);
+        }
+    }
 
     #[test]
     fn screenshot_responses_from_previous_selections_are_ignored() {
