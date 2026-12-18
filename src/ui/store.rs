@@ -317,7 +317,7 @@ impl AppVault {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .frame(egui::Frame::window(&ctx.style()).inner_margin(20))
+            .frame(egui::Frame::window(&ctx.global_style()).inner_margin(20))
             .fixed_size(size)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
