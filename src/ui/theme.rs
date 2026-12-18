@@ -165,18 +165,28 @@ pub(super) fn action(
     .inner
 }
 
-/// One hit target per row; the text and badge are painted inside it, never over child buttons.
+#[derive(Clone, Copy)]
+pub(super) enum NavIcon {
+    Applications,
+    Updates,
+    Store,
+    Settings,
+}
+
+/// Keep labels available to tooltips and accessibility while painting only icons.
 pub(super) fn navigation(
     ui: &mut egui::Ui,
+    icon: NavIcon,
     label: &str,
     count: Option<usize>,
     selected: bool,
 ) -> egui::Response {
     let p = Palette::of(ui);
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.), egui::Sense::click());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.), egui::Sense::click());
+    let label = count.map_or_else(|| label.to_owned(), |count| format!("{label} ({count})"));
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &label)
     });
     if ui.is_rect_visible(rect) {
         let hover = ui
@@ -203,54 +213,77 @@ pub(super) fn navigation(
             ui.painter()
                 .rect_stroke(rect, 8, Stroke::new(1., p.accent), egui::StrokeKind::Inside);
         }
-        let mut text_right = rect.right() - 12.;
-        if let Some(count) = count {
-            let text = count.to_string();
-            let galley =
-                ui.painter()
-                    .layout_no_wrap(text, egui::FontId::proportional(11.), p.muted);
-            let width = (galley.size().x + 14.).max(26.);
-            let badge = egui::Rect::from_center_size(
-                egui::pos2(rect.right() - 12. - width / 2., rect.center().y),
-                Vec2::new(width, 22.),
-            );
-            ui.painter().rect_filled(
-                badge,
-                6,
-                if selected {
-                    mix(p.selection, p.accent, 0.12)
-                } else {
-                    p.control
-                },
-            );
-            ui.painter().text(
-                badge.center(),
-                egui::Align2::CENTER_CENTER,
-                count.to_string(),
-                egui::FontId::proportional(11.),
-                if selected { p.accent } else { p.muted },
-            );
-            text_right = badge.left() - 10.;
-        }
-        let text_rect = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 16., rect.top()),
-            egui::pos2(text_right, rect.bottom()),
+        let center = rect.center();
+        let stroke = Stroke::new(
+            1.7,
+            if selected {
+                p.accent
+            } else if response.hovered() {
+                p.text
+            } else {
+                p.muted
+            },
         );
-        ui.painter()
-            .with_clip_rect(text_rect.intersect(ui.clip_rect()))
-            .text(
-                egui::pos2(text_rect.left(), rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                label,
-                egui::FontId::proportional(13.),
-                if selected || response.hovered() {
-                    p.text
-                } else {
-                    p.muted
-                },
-            );
+        let point = |x, y| center + Vec2::new(x, y);
+        let painter = ui.painter();
+        match icon {
+            NavIcon::Applications => {
+                for x in [-6., 6.] {
+                    for y in [-6., 6.] {
+                        painter.rect_stroke(
+                            egui::Rect::from_center_size(point(x, y), Vec2::splat(8.)),
+                            2,
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+            }
+            NavIcon::Updates => {
+                painter.line_segment([point(0., -10.), point(0., 3.)], stroke);
+                painter.add(egui::Shape::line(
+                    vec![point(-5., -2.), point(0., 3.), point(5., -2.)],
+                    stroke,
+                ));
+                painter.add(egui::Shape::line(
+                    vec![
+                        point(-9., 4.),
+                        point(-9., 10.),
+                        point(9., 10.),
+                        point(9., 4.),
+                    ],
+                    stroke,
+                ));
+            }
+            NavIcon::Store => {
+                painter.rect_stroke(
+                    egui::Rect::from_min_max(point(-9., -4.), point(9., 10.)),
+                    2,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+                painter.add(egui::Shape::line(
+                    vec![
+                        point(-4., -4.),
+                        point(-4., -9.),
+                        point(4., -9.),
+                        point(4., -4.),
+                    ],
+                    stroke,
+                ));
+            }
+            NavIcon::Settings => {
+                for (x, y) in [(-4., -7.), (4., 0.), (-2., 7.)] {
+                    painter.line_segment([point(-10., y), point(x - 3., y)], stroke);
+                    painter.line_segment([point(x + 3., y), point(10., y)], stroke);
+                    painter.circle_stroke(point(x, y), 3., stroke);
+                }
+            }
+        }
     }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
 }
 
 pub(super) fn overflow<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) {
@@ -272,4 +305,38 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
         blend(a.g(), b.g()),
         blend(a.b(), b.b()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_paints_icons_without_labels_or_counts() {
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(Default::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_width(48.);
+                for icon in [
+                    NavIcon::Applications,
+                    NavIcon::Updates,
+                    NavIcon::Store,
+                    NavIcon::Settings,
+                ] {
+                    let response =
+                        navigation(ui, icon, "Accessible navigation label", Some(8), true);
+                    assert!(response.rect.width() >= 40.);
+                    assert_eq!(response.rect.height(), 44.);
+                }
+            });
+        });
+        assert!(output.shapes.len() > 4);
+        assert!(
+            output
+                .shapes
+                .iter()
+                .all(|shape| !matches!(&shape.shape, egui::Shape::Text(_)))
+        );
+        output.drop_without_applying_deltas();
+    }
 }

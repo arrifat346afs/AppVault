@@ -109,7 +109,7 @@ For a one-time setup that keeps following new releases, enter a GitHub repositor
 
 Cards and list rows show **Update** only when a newer release is available. Up-to-date applications have no download or update button. When installed or offered versions are unknown, open **Configure update source → Save and download…** for an explicit manual download. This does not mark an update as newer or enable automatic installation. Nothing is launched automatically after the download. Use **Configure update source** in details to change or remove a saved source later.
 
-The sidebar contains **All Applications**, **Updates Available**, **AppImage Store**, and **Settings**. Applications without a desktop launcher show an **Integrate** button directly on their card or list row. Integration and source setup are handled alongside each application rather than in separate sidebar pages.
+The compact sidebar uses icons for **All Applications**, **Updates Available**, **AppImage Store**, and **Settings**. Hover over an icon for its label and application count; navigation labels also remain available to accessibility tools. Applications without a desktop launcher show an **Integrate** button directly on their card or list row. Integration and source setup are handled alongside each application rather than in separate sidebar pages.
 
 ## File and desktop-entry safety
 

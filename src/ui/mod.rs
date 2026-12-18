@@ -367,20 +367,15 @@ impl AppVault {
     }
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(16, 24))
+            .inner_margin(egui::Margin::symmetric(8, 16))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.;
-                logo(ui, &self.brand_icon, 64.);
-                ui.add_space(8.);
-                ui.label(
-                    RichText::new("YOUR APPIMAGES, IN ONE PLACE")
-                        .size(9.)
-                        .weak(),
-                );
-                ui.add_space(30.);
-                ui.label(RichText::new("LIBRARY").size(10.).weak());
-                ui.add_space(4.);
-                for p in [Page::All, Page::Updates] {
+                logo(ui, &self.brand_icon, 48.);
+                ui.add_space(20.);
+                for (p, icon) in [
+                    (Page::All, theme::NavIcon::Applications),
+                    (Page::Updates, theme::NavIcon::Updates),
+                ] {
                     let count = self
                         .apps
                         .iter()
@@ -390,14 +385,20 @@ impl AppVault {
                             _ => false,
                         })
                         .count();
-                    let r = theme::navigation(ui, p.label(), Some(count), self.page == p);
+                    let r = theme::navigation(ui, icon, p.label(), Some(count), self.page == p);
                     if r.clicked() {
                         self.page = p;
                     }
                 }
                 ui.add_space(8.);
-                if theme::navigation(ui, Page::Store.label(), None, self.page == Page::Store)
-                    .clicked()
+                if theme::navigation(
+                    ui,
+                    theme::NavIcon::Store,
+                    Page::Store.label(),
+                    None,
+                    self.page == Page::Store,
+                )
+                .clicked()
                 {
                     self.page = Page::Store;
                     if !self.store.loading
@@ -413,37 +414,35 @@ impl AppVault {
                 ui.add_space(24.);
                 ui.separator();
                 ui.add_space(8.);
-                if theme::navigation(ui, "Settings", None, self.page == Page::Settings).clicked() {
+                if theme::navigation(
+                    ui,
+                    theme::NavIcon::Settings,
+                    "Settings",
+                    None,
+                    self.page == Page::Settings,
+                )
+                .clicked()
+                {
                     self.page = Page::Settings;
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.label(
-                        RichText::new(format!("AppVault {}", env!("CARGO_PKG_VERSION")))
-                            .size(11.)
-                            .weak(),
-                    );
-                    ui.label(RichText::new("Native. Local. Yours.").size(12.).weak());
-                    ui.add_space(14.);
-                    let count = self.apps.len();
-                    ui.label(RichText::new(format!("{count} applications discovered")).small());
-                    ui.label(
-                        RichText::new(self.config.directory.display().to_string())
-                            .size(11.)
-                            .weak(),
-                    )
-                    .on_hover_text(self.config.directory.display().to_string());
                     if self
                         .self_status
                         .installed
                         .as_ref()
                         .is_some_and(|a| a.update_state == UpdateState::Available)
-                        && theme::action(
-                            ui,
-                            "Update AppVault",
-                            ButtonKind::Primary,
-                            !self.self_busy,
-                        )
-                        .clicked()
+                        && ui
+                            .add_enabled_ui(!self.self_busy, |ui| {
+                                theme::navigation(
+                                    ui,
+                                    theme::NavIcon::Updates,
+                                    "Update AppVault",
+                                    None,
+                                    false,
+                                )
+                            })
+                            .inner
+                            .clicked()
                     {
                         self.self_dialog = Some(SelfTask::Update);
                     }
@@ -1523,7 +1522,7 @@ impl eframe::App for AppVault {
         let palette = theme::Palette::of(ui);
         egui::Panel::left("navigation")
             .frame(egui::Frame::new().fill(palette.sidebar).inner_margin(8))
-            .exact_size(240.)
+            .exact_size(80.)
             .resizable(false)
             .show(ui, |ui| self.sidebar(ui));
         let selected = self
