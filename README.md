@@ -9,10 +9,10 @@ A native Linux AppImage manager written in Rust and egui/eframe. AppVault works 
 The release files are in `dist/`:
 
 ```sh
-chmod +x dist/AppVault-0.1.3-x86_64.AppImage
-./dist/AppVault-0.1.3-x86_64.AppImage
+chmod +x dist/AppVault-0.1.4-x86_64.AppImage
+./dist/AppVault-0.1.4-x86_64.AppImage
 # Or use the ordinary Linux executable:
-./dist/appvault-0.1.3-linux-x86_64
+./dist/appvault-0.1.4-linux-x86_64
 ```
 
 AppVault starts with `~/Applications`. Settings accept another absolute directory (including `~/` shorthand). Automatic discovery, directory monitoring, desktop integration, and checks of confirmed sources are enabled initially. **Automatic installation of updates is disabled.** A missing application directory is created when automatic discovery is enabled.

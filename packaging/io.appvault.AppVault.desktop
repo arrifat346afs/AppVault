@@ -7,4 +7,4 @@ Icon=io.appvault.AppVault
 Terminal=false
 Categories=Settings;PackageManager;
 StartupWMClass=io.appvault.AppVault
-X-AppImage-Version=0.1.3
+X-AppImage-Version=0.1.4
