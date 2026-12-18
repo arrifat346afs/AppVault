@@ -153,7 +153,7 @@ Files use the XDG conventions:
 | `$XDG_DATA_HOME/appvault/self-update-pending.json` | Verified replacement identity for recovery after an interrupted self-update |
 | `$XDG_DATA_HOME/icons/hicolor/192x192/apps/` | Installed launcher icons |
 
-State uses small, atomically replaced JSON documents rather than a database runtime. Malformed state/settings are reported and retained instead of silently overwritten. Unchanged AppImages reuse cached metadata; a rescan refreshes desktop-entry associations without unpacking their payloads again. Settings → Clear metadata and icon cache forces fresh inspection. Settings include scan/monitor preferences, check frequency, release channel, backups, appearance, download concurrency, and optional automatic installation.
+State uses small, atomically replaced JSON documents rather than a database runtime. Malformed state/settings are reported and retained instead of silently overwritten. Unchanged AppImages reuse cached metadata; a rescan refreshes desktop-entry associations without unpacking their payloads again. Settings → Cache → Clear metadata and icon cache forces fresh inspection. Settings include scan/monitor preferences, check frequency, release channel, backups, appearance, download concurrency, and optional automatic installation. Settings cards use two columns on wide windows and stack on smaller windows; Save settings stays above the scrolling content. AppVault's installation paths and version details are available under Installation details.
 
 ## Architecture
 

@@ -1060,27 +1060,45 @@ impl AppVault {
         self.source = Some(SourceEditor::for_app(app));
     }
     fn self_settings(&mut self, ui: &mut egui::Ui) {
-        section(ui, "AppVault installation & updates");
-        ui.label(format!("Running version: {}", env!("CARGO_PKG_VERSION")));
+        ui.horizontal(|ui| {
+            logo(ui, &self.brand_icon, 40.);
+            ui.label(
+                RichText::new(format!("AppVault {}", env!("CARGO_PKG_VERSION")))
+                    .size(21.)
+                    .strong(),
+            );
+        });
         if let Some(app) = &self.self_status.installed {
-            ui.label(format!("Installed AppImage: {}", app.path.display()));
-            ui.label(format!(
-                "Installed version: {}",
-                app.metadata.version.as_deref().unwrap_or("Unknown")
-            ));
-            ui.label(if app.checked_at.is_some() {
+            let state = if app.checked_at.is_some() {
                 app.update_state.label()
             } else {
                 "AppVault updates have not been checked yet"
+            };
+            ui.label(
+                RichText::new(state).color(if app.update_state == UpdateState::UpToDate {
+                    ACCENT
+                } else {
+                    ui.visuals().text_color()
+                }),
+            );
+            egui::CollapsingHeader::new("Installation details").show(ui, |ui| {
+                detail(ui, "Installed version", app.metadata.version.as_deref());
+                detail(
+                    ui,
+                    "Latest version",
+                    app.release.as_ref().map(|release| release.version.as_str()),
+                );
+                detail(
+                    ui,
+                    "Installed AppImage",
+                    Some(app.path.to_string_lossy().as_ref()),
+                );
+                if let Some(entry) = app.desktop_entries.first() {
+                    detail(ui, "Desktop entry", Some(entry.to_string_lossy().as_ref()));
+                } else {
+                    ui.label("Desktop entry is missing. Use Install / repair launcher.");
+                }
             });
-            if let Some(release) = &app.release {
-                ui.label(format!("Latest version: {}", release.version));
-            }
-            if let Some(entry) = app.desktop_entries.first() {
-                ui.label(format!("Desktop entry: {}", entry.display()));
-            } else {
-                ui.label("Desktop entry is missing. Use Install / repair launcher.");
-            }
             if let Some(error) = &app.error {
                 ui.label(RichText::new(error).color(Color32::from_rgb(223, 106, 102)));
             }
@@ -1159,7 +1177,8 @@ impl AppVault {
                 size_label(progress.downloaded),
                 size_label(progress.bytes_per_second as u64)
             ));
-            if ui.button("Cancel AppVault download").clicked() {
+            if theme::action(ui, "Cancel AppVault download", ButtonKind::Secondary, true).clicked()
+            {
                 self.backend
                     .send(Command::Cancel(crate::self_manage::ID.into()));
             }
@@ -1214,110 +1233,171 @@ impl AppVault {
         }
     }
     fn settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Settings");
-        ui.label(RichText::new("Make AppVault feel at home.").weak());
-        ui.add_space(20.);
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.set_max_width(700.);
-            self.self_settings(ui);
-            section(ui, "Discovery & integration");
-            ui.label("AppImage folder");
-            ui.add_sized(
-                [ui.available_width(), 36.],
-                egui::TextEdit::singleline(&mut self.directory).hint_text("/home/you/Applications"),
-            );
-            ui.label(
-                RichText::new("Only immediate files are scanned. Subfolders are always ignored.")
-                    .small()
-                    .weak(),
-            );
-            ui.checkbox(
-                &mut self.config.auto_discover,
-                "Discover applications automatically",
-            );
-            ui.checkbox(&mut self.config.monitor, "Watch the folder for changes");
-            ui.checkbox(
-                &mut self.config.auto_integrate,
-                "Automatically create missing desktop entries",
-            );
-            section(ui, "Updates & downloads");
-            ui.checkbox(
-                &mut self.config.auto_check,
-                "Check verified sources automatically",
-            );
-            ui.horizontal(|ui| {
-                ui.label("Check every");
-                ui.add(
-                    egui::DragValue::new(&mut self.config.check_interval_hours)
-                        .range(1..=8760)
-                        .suffix(" hours"),
-                );
+        let mut save = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.vertical(|ui| {
+                ui.heading("Settings");
+                ui.label(RichText::new("Make AppVault feel at home.").weak());
             });
-            ui.checkbox(&mut self.config.prerelease, "Include prerelease versions");
-            ui.checkbox(
-                &mut self.config.auto_install,
-                "Automatically install updates from sources I have verified",
-            );
-            if self.config.auto_install {
-                ui.label(
-                    RichText::new(
-                        "Updates keep backups and skip applications detected as running.",
-                    )
-                    .small()
-                    .color(ACCENT),
-                );
-            }
-            ui.horizontal(|ui| {
-                ui.label("Concurrent downloads");
-                ui.add(egui::DragValue::new(&mut self.config.download_concurrency).range(1..=8));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                save = theme::action(ui, "Save settings", ButtonKind::Primary, true).clicked();
             });
-            ui.horizontal(|ui| {
-                ui.label("Backups to keep per application");
-                ui.add(egui::DragValue::new(&mut self.config.backup_retention).range(1..=20));
-            });
-            section(ui, "Appearance");
-            ui.horizontal(|ui| {
-                ui.label("Theme");
-                for (value, label) in [("system", "System"), ("dark", "Dark"), ("light", "Light")] {
-                    ui.selectable_value(&mut self.config.theme, value.into(), label);
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Layout");
-                ui.selectable_value(&mut self.config.grid, true, "Grid");
-                ui.selectable_value(&mut self.config.grid, false, "List");
-            });
-            ui.add(egui::Slider::new(&mut self.config.icon_size, 24. ..=96.).text("Icon size"));
-            ui.checkbox(&mut self.config.animations, "Subtle interface animations");
-            section(ui, "Cache");
-            ui.label("Rebuild metadata and icons without touching your AppImages.");
-            if ui.button("Clear metadata and icon cache").clicked() {
-                self.textures.clear();
-                self.requested.clear();
-                self.backend.send(Command::ClearCache);
-            }
-            ui.add_space(24.);
-            if theme::action(ui, "Save settings", ButtonKind::Primary, true).clicked() {
-                let expanded = if self.directory == "~" {
-                    crate::config::home()
-                } else if let Some(rest) = self.directory.strip_prefix("~/") {
-                    crate::config::home().join(rest)
-                } else {
-                    self.directory.clone().into()
-                };
-                let mut c = self.config.clone();
-                c.directory = expanded;
-                match c.validate() {
-                    Ok(()) => {
-                        self.config = c;
-                        self.backend.send(Command::SaveConfig(self.config.clone()));
-                        self.theme(ui.ctx());
-                    }
-                    Err(e) => self.toast = Some((e.to_string(), true, Instant::now())),
-                }
-            }
-            ui.add_space(25.);
         });
+        ui.add_space(20.);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let count = if ui.available_width() >= 1000. { 2 } else { 1 };
+                ui.columns(count, |columns| {
+                    settings_card(
+                        &mut columns[0],
+                        "AppVault installation & updates",
+                        "Your installed copy and official releases",
+                        |ui| self.self_settings(ui),
+                    );
+                    settings_card(
+                        &mut columns[0],
+                        "Discovery & integration",
+                        "Choose where your applications live",
+                        |ui| {
+                            ui.label("AppImage folder");
+                            ui.add_sized(
+                                [ui.available_width(), 36.],
+                                egui::TextEdit::singleline(&mut self.directory)
+                                    .hint_text("/home/you/Applications"),
+                            );
+                            ui.label(
+                                RichText::new("Only immediate files are scanned. Subfolders are always ignored.")
+                                    .small()
+                                    .weak(),
+                            );
+                            ui.checkbox(
+                                &mut self.config.auto_discover,
+                                "Discover applications automatically",
+                            );
+                            ui.checkbox(&mut self.config.monitor, "Watch the folder for changes");
+                            ui.checkbox(
+                                &mut self.config.auto_integrate,
+                                "Automatically create missing desktop entries",
+                            );
+                        },
+                    );
+                    let right = count - 1;
+                    settings_card(
+                        &mut columns[right],
+                        "Updates & downloads",
+                        "Control update checks, downloads, and backups",
+                        |ui| {
+                            ui.checkbox(
+                                &mut self.config.auto_check,
+                                "Check verified sources automatically",
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label("Check every");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.config.check_interval_hours)
+                                        .range(1..=8760)
+                                        .suffix(" hours"),
+                                );
+                            });
+                            ui.checkbox(&mut self.config.prerelease, "Include prerelease versions");
+                            ui.checkbox(
+                                &mut self.config.auto_install,
+                                "Automatically install updates from sources I have verified",
+                            );
+                            if self.config.auto_install {
+                                ui.label(
+                                    RichText::new("Updates keep backups and skip applications detected as running.")
+                                        .small()
+                                        .color(ACCENT),
+                                );
+                            }
+                            egui::Grid::new("download-settings").show(ui, |ui| {
+                                ui.label("Concurrent downloads");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.config.download_concurrency)
+                                        .range(1..=8),
+                                );
+                                ui.end_row();
+                                ui.label("Backups to keep per application");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.config.backup_retention)
+                                        .range(1..=20),
+                                );
+                                ui.end_row();
+                            });
+                        },
+                    );
+                    settings_card(
+                        &mut columns[right],
+                        "Appearance",
+                        "Personalize your workspace",
+                        |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Theme");
+                                for (value, label) in
+                                    [("system", "System"), ("dark", "Dark"), ("light", "Light")]
+                                {
+                                    ui.selectable_value(
+                                        &mut self.config.theme,
+                                        value.into(),
+                                        label,
+                                    );
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Layout");
+                                ui.selectable_value(&mut self.config.grid, true, "Grid");
+                                ui.selectable_value(&mut self.config.grid, false, "List");
+                            });
+                            ui.add(
+                                egui::Slider::new(&mut self.config.icon_size, 24. ..=96.)
+                                    .text("Icon size"),
+                            );
+                            ui.checkbox(&mut self.config.animations, "Subtle interface animations");
+                        },
+                    );
+                    settings_card(
+                        &mut columns[right],
+                        "Cache",
+                        "Refresh cached information when needed",
+                        |ui| {
+                            ui.label("Rebuild metadata and icons without touching your AppImages.");
+                            if theme::action(
+                                ui,
+                                "Clear metadata and icon cache",
+                                ButtonKind::Secondary,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.textures.clear();
+                                self.requested.clear();
+                                self.backend.send(Command::ClearCache);
+                            }
+                        },
+                    );
+                });
+            });
+        if save {
+            let expanded = if self.directory == "~" {
+                crate::config::home()
+            } else if let Some(rest) = self.directory.strip_prefix("~/") {
+                crate::config::home().join(rest)
+            } else {
+                self.directory.clone().into()
+            };
+            let mut c = self.config.clone();
+            c.directory = expanded;
+            match c.validate() {
+                Ok(()) => {
+                    self.config = c;
+                    self.backend.send(Command::SaveConfig(self.config.clone()));
+                    self.theme(ui.ctx());
+                }
+                Err(e) => self.toast = Some((e.to_string(), true, Instant::now())),
+            }
+        }
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.github_install_dialog(ctx);
@@ -1565,12 +1645,29 @@ fn detail(ui: &mut egui::Ui, label: &str, value: Option<&str>) {
             .selectable(true),
     );
 }
-fn section(ui: &mut egui::Ui, label: &str) {
-    ui.add_space(16.);
-    ui.label(RichText::new(label).size(18.).strong());
-    ui.separator();
-    ui.add_space(5.);
+fn settings_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    let palette = theme::Palette::of(ui);
+    let frame = egui::Frame::new()
+        .fill(palette.surface)
+        .stroke(Stroke::new(1., palette.border))
+        .corner_radius(12)
+        .inner_margin(20);
+    let width = (ui.available_width() - frame.total_margin().sum().x).max(0.);
+    frame.show(ui, |ui| {
+        ui.set_width(width);
+        ui.label(RichText::new(title).size(18.).strong());
+        ui.label(RichText::new(subtitle).small().weak());
+        ui.add_space(8.);
+        contents(ui);
+    });
+    ui.add_space(10.);
 }
+
 fn kind_label(kind: &SourceKind) -> &'static str {
     match kind {
         SourceKind::GitHub => "GitHub Releases",
@@ -1682,6 +1779,31 @@ fn logo(ui: &mut egui::Ui, texture: &egui::TextureHandle, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn settings_cards_fit_their_column_and_keep_controls_inside() {
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(Default::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                for width in [450., 700.] {
+                    ui.scope(|ui| {
+                        ui.set_width(width);
+                        let left = ui.cursor().left();
+                        settings_card(ui, "Discovery & integration", "Application folder", |ui| {
+                            let mut path = "/home/you/Applications".to_owned();
+                            let input = ui.add_sized(
+                                [ui.available_width(), 36.],
+                                egui::TextEdit::singleline(&mut path),
+                            );
+                            assert!(input.rect.left() > left);
+                            assert!(input.rect.right() < left + width);
+                        });
+                        assert!((ui.min_rect().width() - width).abs() < 1.);
+                    });
+                }
+            });
+        });
+        output.drop_without_applying_deltas();
+    }
     #[test]
     fn version_status_distinguishes_installed_and_upstream_versions() {
         let mut app = AppRecord::default();
