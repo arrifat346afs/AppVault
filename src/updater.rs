@@ -301,6 +301,10 @@ pub(crate) async fn download_validated(
     cancel: Arc<AtomicBool>,
     progress: impl Fn(Progress) + Send + Sync + 'static,
 ) -> Result<tempfile::NamedTempFile> {
+    // AppImages can be several gigabytes; the shared client timeout is intended
+    // for API calls and can otherwise abort a slow but healthy download.
+    const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+    const DOWNLOAD_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
     ensure!(
         app.source.as_ref().is_some_and(|s| s.verified),
         "Update source has not been confirmed"
@@ -355,7 +359,7 @@ pub(crate) async fn download_validated(
     for (index, part) in parts.iter().enumerate() {
         ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");
         let response = tokio::select! {
-            r=client.get(&part.url).send() => r?,
+            r=client.get(&part.url).timeout(DOWNLOAD_TIMEOUT).send() => r?,
             _=wait_cancel(cancel.clone()) => anyhow::bail!("Download cancelled"),
         }
         .error_for_status()?;
@@ -389,7 +393,7 @@ pub(crate) async fn download_validated(
         let mut part_hash = part.checksum.as_ref().map(|_| sha2::Sha256::new());
         loop {
             let next = tokio::select! {
-                r=tokio::time::timeout(std::time::Duration::from_secs(45),stream.next()) => r.context("Download stalled")?,
+                r=tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT,stream.next()) => r.context("Download stalled")?,
                 _=wait_cancel(cancel.clone()) => anyhow::bail!("Download cancelled"),
             };
             let Some(chunk) = next else {
