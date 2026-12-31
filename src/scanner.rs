@@ -65,8 +65,12 @@ pub fn scan(config: &Config, old: &[AppRecord], icons: &Path, force: bool) -> Re
         let id = cached
             .map(|a| a.id.clone())
             .unwrap_or_else(|| crate::storage::id_for_path(&path));
+        let filename_name = path.file_stem().unwrap_or_default().to_string_lossy();
+        let legacy_filename_fallback =
+            !app.metadata.name_from_filename && app.metadata.name == filename_name;
         if force
             || cached.is_none()
+            || legacy_filename_fallback
             || app.size != stat.len()
             || app.modified_ns != modified_ns
             || app.inode != stat.ino()

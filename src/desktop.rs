@@ -295,18 +295,7 @@ pub fn is_owned(path: &Path) -> bool {
         .zip(fs::read(path).ok())
         .is_some_and(|(hash, b)| hash == digest(&b))
 }
-pub fn integrate(app: &AppRecord) -> Result<PathBuf> {
-    let index = index_in(&application_dirs());
-    if let Some(p) = find(&index, &app.path).first() {
-        return Ok(p.clone());
-    }
-    let dir = config::data_home().join("applications");
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("appvault-{}.desktop", app.id));
-    ensure!(
-        !path.exists(),
-        "Desktop entry already exists; refusing to overwrite it"
-    );
+fn entry_text(app: &AppRecord) -> Result<String> {
     let mut text = format!(
         "[Desktop Entry]\nType=Application\nName={}\nExec={}\nTryExec={}\nTerminal=false\nX-AppVault-Id={}\n",
         clean(&app.metadata.name),
@@ -345,6 +334,21 @@ pub fn integrate(app: &AppRecord) -> Result<PathBuf> {
             clean(dest.to_str().context("Invalid icon path")?)
         ));
     }
+    Ok(text)
+}
+pub fn integrate(app: &AppRecord) -> Result<PathBuf> {
+    let index = index_in(&application_dirs());
+    if let Some(p) = find(&index, &app.path).first() {
+        return Ok(p.clone());
+    }
+    let dir = config::data_home().join("applications");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("appvault-{}.desktop", app.id));
+    ensure!(
+        !path.exists(),
+        "Desktop entry already exists; refusing to overwrite it"
+    );
+    let text = entry_text(app)?;
     let mut owners = ownership()?;
     // create_new protects desktop entries installed concurrently by another manager.
     use std::io::Write;
@@ -356,6 +360,66 @@ pub fn integrate(app: &AppRecord) -> Result<PathBuf> {
     f.sync_all()?;
     owners.insert(path.clone(), digest(text.as_bytes()));
     crate::storage::atomic_json(&ownership_path(), &owners)?;
+    refresh(&dir);
+    Ok(path)
+}
+/// Rebuild AppVault-owned desktop entries for this application. External entries
+/// are reused but never changed or deleted.
+pub fn repair(app: &AppRecord) -> Result<PathBuf> {
+    let mut owners = ownership()?;
+    let managed: Vec<_> = owners
+        .iter()
+        .filter_map(|(path, expected)| {
+            let bytes = fs::read(path).ok()?;
+            (digest(&bytes) == *expected
+                && parse_entry(std::str::from_utf8(&bytes).ok()?)
+                    .get("X-AppVault-Id")
+                    .is_some_and(|id| id == &app.id))
+            .then(|| path.clone())
+        })
+        .collect();
+    let index = index_in(&application_dirs());
+    let current = find(&index, &app.path);
+    if let Some(external) = current.iter().find(|path| !managed.contains(path)) {
+        for path in &managed {
+            if path.as_path() != external.as_path() {
+                remove_owned(path)?;
+            }
+        }
+        return Ok(external.clone());
+    }
+
+    let dir = config::data_home().join("applications");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("appvault-{}.desktop", app.id));
+    let text = entry_text(app)?;
+    if path.exists() {
+        ensure!(
+            is_owned(&path),
+            "Desktop entry already exists and is not managed by AppVault"
+        );
+        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+        use std::io::Write;
+        temp.write_all(text.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(&path)?;
+    } else {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    owners.insert(path.clone(), digest(text.as_bytes()));
+    crate::storage::atomic_json(&ownership_path(), &owners)?;
+    fs::File::open(&dir)?.sync_all()?;
+    for stale in managed {
+        if stale != path {
+            remove_owned(&stale)?;
+        }
+    }
     refresh(&dir);
     Ok(path)
 }

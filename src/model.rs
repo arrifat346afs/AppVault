@@ -94,6 +94,8 @@ pub struct Release {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Metadata {
     pub name: String,
+    #[serde(default)]
+    pub name_from_filename: bool,
     pub description: Option<String>,
     pub version: Option<String>,
     #[serde(default)]

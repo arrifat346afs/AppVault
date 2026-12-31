@@ -26,6 +26,9 @@ struct IconFailure {
     retry_at: Instant,
 }
 impl Store {
+    pub(super) fn cached_icon(&self, id: &str) -> Option<&egui::TextureHandle> {
+        self.icons.get(id).map(|(texture, _)| texture)
+    }
     pub(super) fn receive_screenshot(
         &mut self,
         ctx: &egui::Context,
@@ -250,52 +253,24 @@ impl AppVault {
                 ui.add(egui::Label::new(RichText::new(categories).small().weak()).truncate());
                 let source = entry.source.as_ref().map(|s| s.url.trim_start_matches("https://")).unwrap_or("No automatic install link available");
                 ui.add(egui::Label::new(RichText::new(source).size(10.).weak()).truncate()).on_hover_text(source);
-                if self.github.busy && self.github.store_entry.as_deref() == Some(entry.id.as_str()) {
-                    if let Some(progress) = self.progress.get(crate::installer::ID) {
-                        let fraction = progress.total.filter(|n| *n > 0).map_or(0., |n| progress.downloaded as f32 / n as f32);
-                        ui.horizontal(|ui| {
-                            let caption = if progress.phase.starts_with("Downloading") {
-                                format!("{} · {}/s", size_label(progress.downloaded), size_label(progress.bytes_per_second as u64))
-                            } else { progress.phase.clone() };
-                            ui.add(egui::ProgressBar::new(fraction).desired_width((ui.available_width() - 40.).max(30.))
-                                .animate(self.config.animations).text(caption)).on_hover_text(&progress.phase);
-                            if ui.small_button("×").on_hover_text("Cancel installation").clicked() {
-                                self.github.automatic = false;
-                                self.github.cancelled = true;
-                                self.backend.send(Command::Cancel(crate::installer::ID.into()));
-                            }
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Finding AppImage…");
-                            if ui.small_button("×").on_hover_text("Cancel installation").clicked() {
-                                self.github.automatic = false;
-                                self.github.cancelled = true;
-                                self.backend.send(Command::Cancel(crate::installer::ID.into()));
-                            }
-                        });
+                ui.horizontal_wrapped(|ui| {
+                    if self.store.installed.contains(&entry.id) {
+                        theme::action(ui, "Installed", ButtonKind::Secondary, false);
+                    } else if theme::action(ui, "Install", ButtonKind::Primary, entry.source.is_some() && !self.github.is_open())
+                        .on_hover_text("Download from the displayed publisher source, validate, and create its desktop launcher").clicked()
+                    {
+                        self.begin_store_install(entry);
                     }
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        if self.store.installed.contains(&entry.id) {
-                            theme::action(ui, "Installed", ButtonKind::Secondary, false);
-                        } else if theme::action(ui, "Install", ButtonKind::Primary, entry.source.is_some() && !self.github.busy)
-                            .on_hover_text("Download from the displayed publisher source, validate, and create its desktop launcher").clicked()
-                        {
-                            self.begin_store_install(entry);
-                        }
-                        if theme::action(ui, "Details", ButtonKind::Quiet, true).clicked() {
-                            details = true;
-                        }
-                        let link = entry.source.as_ref().map_or(&entry.page, |source| &source.url);
-                        if theme::action(ui, "Open link", ButtonKind::Quiet, true)
-                            .on_hover_text(format!("Open {link} in your default browser")).clicked()
-                        {
-                            self.backend.send(Command::OpenUrl(link.clone()));
-                        }
-                    });
-                }
+                    if theme::action(ui, "Details", ButtonKind::Quiet, true).clicked() {
+                        details = true;
+                    }
+                    let link = entry.source.as_ref().map_or(&entry.page, |source| &source.url);
+                    if theme::action(ui, "Open link", ButtonKind::Quiet, true)
+                        .on_hover_text(format!("Open {link} in your default browser")).clicked()
+                    {
+                        self.backend.send(Command::OpenUrl(link.clone()));
+                    }
+                });
             });
         }).response.on_hover_cursor(egui::CursorIcon::PointingHand);
         response.widget_info(|| {
@@ -315,87 +290,66 @@ impl AppVault {
         let Some(entry) = self.store.selected.clone() else {
             return;
         };
-        let mut open = true;
-        let size = details_size(ctx.content_rect().size());
-        egui::Window::new("Application details")
-            .id(egui::Id::unique("store-details"))
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .frame(egui::Frame::window(&ctx.global_style()).inner_margin(20))
-            .fixed_size(size)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    self.store_icon(ui, &entry);
-                    ui.vertical(|ui| {
-                        ui.heading(&entry.name);
-                        if !entry.author.is_empty() {
-                            ui.label(RichText::new(&entry.author).weak());
-                        }
+        let mut close = false;
+        let viewport_height = ctx.content_rect().height();
+        let modal = theme::modal(ctx, "store-details", 960., |ui| {
+            ui.set_max_height((viewport_height - 76.).max(1.));
+            close = theme::dialog_header(
+                ui,
+                &entry.name,
+                (!entry.author.is_empty()).then_some(entry.author.as_str()),
+                true,
+            );
+            let footer_height = ui.spacing().interact_size.y + 16.;
+            egui::ScrollArea::vertical()
+                .id_salt(("store-details-body", &entry.id))
+                .auto_shrink([false, false])
+                .max_height((ui.available_height() - footer_height).max(1.))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        self.store_icon(ui, &entry);
                     });
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if self.store.installed.contains(&entry.id) {
-                        theme::action(ui, "Installed", ButtonKind::Secondary, false);
-                    } else if theme::action(ui, "Install", ButtonKind::Primary, entry.source.is_some() && !self.github.busy).clicked() {
-                        self.begin_store_install(&entry);
-                    }
-                    if theme::action(ui, "Catalog page", ButtonKind::Quiet, true).clicked() {
-                        self.backend.send(Command::OpenUrl(entry.page.clone()));
-                    }
-                });
-                ui.add_space(8.);
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .id_salt(("store-details-body", &entry.id))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.github.store_entry.as_deref() == Some(&entry.id) {
-                            if self.github.busy {
-                                if let Some(progress) = self.progress.get(crate::installer::ID) {
-                                    let fraction = progress.total.filter(|n| *n > 0).map_or(0., |n| progress.downloaded as f32 / n as f32);
-                                    ui.add(egui::ProgressBar::new(fraction).animate(self.config.animations).text(&progress.phase));
-                                } else {
-                                    ui.horizontal(|ui| { ui.spinner(); ui.label("Finding AppImage…"); });
-                                }
-                                if theme::action(ui, "Cancel installation", ButtonKind::Secondary, true).clicked() {
-                                    self.github.automatic = false;
-                                    self.github.cancelled = true;
-                                    self.backend.send(Command::Cancel(crate::installer::ID.into()));
-                                }
-                            }
-                            if let Some(error) = &self.github.error {
-                                ui.colored_label(ui.visuals().error_fg_color, error);
-                            }
-                        }
-                        let palette = theme::Palette::of(ui);
-                        egui::Frame::new()
-                            .fill(palette.input)
-                            .corner_radius(10)
-                            .inner_margin(16)
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                self.store_screenshots(ui, &entry, (size.y * 0.42).min(360.));
-                            });
-                        ui.add_space(12.);
-                        ui.label(RichText::new("About this application").size(18.).strong());
-                        if entry.source.is_none() {
-                            ui.label("No automatic install source is available. See the catalog page for publisher links.");
-                        }
-                        ui.add_space(8.);
-                        ui.label(if entry.description.is_empty() { "No description available." } else { &entry.description });
-                        if !entry.categories.is_empty() {
-                            ui.label(RichText::new(entry.categories.iter().map(|c| category_label(c)).collect::<Vec<_>>().join(" · ")).weak());
-                        }
-                        detail(ui, "License", entry.license.as_deref());
-                        if let Some(source) = &entry.source {
-                            detail(ui, "Download source", Some(&source.url));
-                            ui.label(RichText::new("Publisher source from the community catalog. Install downloads and validates the AppImage and creates its desktop launcher.").small().weak());
-                        }
+                    ui.add_space(8.);
+                    theme::information_card(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let screenshot_height = (viewport_height * 0.32).clamp(120., 360.);
+                        self.store_screenshots(ui, &entry, screenshot_height);
                     });
+                    ui.add_space(12.);
+                    ui.label(RichText::new("About this application").size(18.).strong());
+                    if entry.source.is_none() {
+                        ui.label("No automatic install source is available. See the catalog page for publisher links.");
+                    }
+                    ui.add_space(8.);
+                    ui.label(if entry.description.is_empty() { "No description available." } else { &entry.description });
+                    if !entry.categories.is_empty() {
+                        ui.label(RichText::new(entry.categories.iter().map(|c| category_label(c)).collect::<Vec<_>>().join(" · ")).weak());
+                    }
+                    detail(ui, "License", entry.license.as_deref());
+                    if let Some(source) = &entry.source {
+                        detail(ui, "Download source", Some(&source.url));
+                        ui.label(RichText::new("Publisher source from the community catalog. Install downloads and validates the AppImage and creates its desktop launcher.").small().weak());
+                    }
+                });
+            theme::dialog_footer(ui, |ui| {
+                if self.store.installed.contains(&entry.id) {
+                    theme::action(ui, "Installed", ButtonKind::Secondary, false);
+                } else if theme::action(
+                    ui,
+                    "Install",
+                    ButtonKind::Primary,
+                    entry.source.is_some() && !self.github.is_open(),
+                )
+                .clicked()
+                {
+                    self.begin_store_install(&entry);
+                }
+                if theme::action(ui, "Catalog page", ButtonKind::Secondary, true).clicked() {
+                    self.backend.send(Command::OpenUrl(entry.page.clone()));
+                }
             });
-        if !open {
+        });
+        if close || modal.should_close() {
             self.store.selected = None;
             self.store.screenshot = None;
         }
@@ -535,12 +489,6 @@ impl AppVault {
         );
     }
 }
-fn details_size(available: Vec2) -> Vec2 {
-    Vec2::new(
-        (available.x - 80.).clamp(0., 960.),
-        (available.y - 80.).clamp(0., 800.),
-    )
-}
 fn category_label(category: &str) -> &str {
     match category {
         "" => "All categories",
@@ -559,17 +507,6 @@ fn category_label(category: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn details_window_uses_more_space_and_fits_small_viewports() {
-        assert_eq!(details_size(Vec2::new(1292., 1240.)), Vec2::new(960., 800.));
-        assert_eq!(details_size(Vec2::new(860., 580.)), Vec2::new(780., 500.));
-        for available in [Vec2::ZERO, Vec2::new(640., 480.), Vec2::new(1920., 1080.)] {
-            let size = details_size(available);
-            assert!(size.x >= 0. && size.x <= available.x);
-            assert!(size.y >= 0. && size.y <= available.y);
-        }
-    }
 
     #[test]
     fn screenshot_responses_from_previous_selections_are_ignored() {

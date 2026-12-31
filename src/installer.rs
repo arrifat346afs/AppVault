@@ -2,7 +2,7 @@
 use crate::{
     config::Config,
     model::{AppRecord, Metadata, Release, SourceKind, UpdateSource, UpdateState},
-    updater::Progress,
+    updater::{Progress, ProgressStage},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -215,11 +215,11 @@ pub async fn install(
         ..Default::default()
     };
     let staging =
-        crate::updater::download_validated(client, &app, &plan.release, cancel.clone(), progress)
+        crate::updater::download_validated(client, &app, &plan.release, cancel.clone(), &progress)
             .await?;
     tokio::task::spawn_blocking(move || {
         let _lock = lock;
-        commit(app, plan.release, staging, &cancel)
+        commit(app, plan.release, staging, &cancel, &progress)
     })
     .await?
 }
@@ -229,7 +229,9 @@ fn commit(
     release: Release,
     staging: tempfile::NamedTempFile,
     cancel: &AtomicBool,
+    progress: &impl Fn(Progress),
 ) -> Result<InstallOutcome> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");
     let icons = tempfile::tempdir()?;
     let fallback = staging
         .path()
@@ -258,6 +260,14 @@ fn commit(
     staging.as_file().sync_all()?;
     let stat = staging.as_file().metadata()?;
     ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");
+    // From here the durable commit and desktop registration finish together.
+    progress(Progress {
+        stage: ProgressStage::Integrating,
+        downloaded: stat.len(),
+        total: Some(stat.len()),
+        phase: "Integrating with desktop".into(),
+        ..Default::default()
+    });
     // persist_noclobber also protects against files/symlinks created during the download.
     staging
         .persist_noclobber(&app.path)

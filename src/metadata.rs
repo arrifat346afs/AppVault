@@ -15,6 +15,7 @@ pub fn inspect(path: &Path, icon_dir: &Path, id: &str) -> Result<Metadata> {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned(),
+        name_from_filename: true,
         architecture: info.architecture,
         format: info.format,
         update_info: info.update_info,
@@ -105,6 +106,7 @@ fn extract(path: &Path, offset: u64, icon_dir: &Path, id: &str, m: &mut Metadata
         let fields = crate::desktop::parse_entry(&text);
         if let Some(v) = fields.get("Name").filter(|s| !s.trim().is_empty()) {
             m.name = v.clone();
+            m.name_from_filename = false;
         }
         m.description = fields.get("Comment").cloned();
         m.version = fields
@@ -260,7 +262,12 @@ pub fn apply_appstream(data: &[u8], m: &mut Metadata) -> Result<()> {
             Event::Text(t) if !localized => {
                 let s = quick_xml::escape::unescape(t.as_ref())?.into_owned();
                 match stack.last().map(String::as_str) {
-                    Some("name") if stack.len() == 2 => m.name = s,
+                    Some("name") if stack.len() == 2 => {
+                        if !s.trim().is_empty() {
+                            m.name = s;
+                            m.name_from_filename = false;
+                        }
+                    }
                     Some("summary") => m.description = Some(s),
                     Some("developer_name") => m.developer = Some(s),
                     Some("name") if stack.iter().any(|s| s == "developer") => m.developer = Some(s),

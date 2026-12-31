@@ -26,6 +26,7 @@ pub enum Command {
     UpdateAll,
     Cancel(String),
     Integrate(String),
+    FixDesktopEntry(String),
     Launch(String, bool),
     Rollback(String),
     Remove(String, Vec<PathBuf>),
@@ -64,7 +65,7 @@ pub enum Event {
     SelfStatus(Box<crate::self_manage::Status>),
     SelfBusy(bool),
     GithubResult(Result<Box<crate::installer::InstallPlan>, GithubError>),
-    GithubInstalled(bool),
+    GithubInstalled(Result<(String, Vec<String>), String>),
     Catalog(Result<Box<crate::catalog::Catalog>, String>, bool),
     CatalogIcon(String, Result<(Vec<u8>, [usize; 2]), String>),
     CatalogScreenshot(String, Result<(Vec<u8>, [usize; 2]), String>),
@@ -273,31 +274,14 @@ fn coordinate(
                     emit.send(Event::Finished(crate::installer::ID.into()));
                     match result {
                         Ok(outcome) => {
-                            let name = outcome.app.metadata.name.clone();
-                            let integrated = outcome.app.integrated();
+                            let id = outcome.app.id.clone();
                             db.apps.retain(|app| app.path != outcome.app.path);
                             db.apps.push(outcome.app);
                             dirty = true;
-                            emit.send(Event::GithubInstalled(true));
-                            emit.send(Event::Notice(
-                                format!(
-                                    "{name} installed{}",
-                                    if integrated { " and integrated" } else { "" }
-                                ),
-                                false,
-                            ));
-                            if !outcome.warnings.is_empty() {
-                                emit.send(Event::Notice(outcome.warnings.join("\n"), true));
-                            }
+                            emit.send(Event::GithubInstalled(Ok((id, outcome.warnings))));
                         }
                         Err(error) => {
-                            let message = format!("{error:#}");
-                            emit.send(Event::GithubInstalled(false));
-                            emit.send(Event::GithubResult(Err(GithubError {
-                                message: message.clone(),
-                                choices: vec![],
-                            })));
-                            emit.send(Event::Notice(message, true));
+                            emit.send(Event::GithubInstalled(Err(format!("{error:#}"))));
                         }
                     }
                 }
@@ -823,10 +807,7 @@ fn coordinate(
             Command::Cancel(id) => {
                 if id == crate::installer::ID && pending_github_install.take().is_some() {
                     emit.send(Event::Finished(id.clone()));
-                    emit.send(Event::GithubResult(Err(GithubError {
-                        message: "Installation cancelled".into(),
-                        choices: vec![],
-                    })));
+                    emit.send(Event::GithubInstalled(Err("Installation cancelled".into())));
                 }
                 if id == crate::self_manage::ID && pending_self_task.take().is_some() {
                     emit.send(Event::SelfBusy(false));
@@ -981,6 +962,7 @@ fn coordinate(
                     Command::Update(id)
                     | Command::Download(id, _)
                     | Command::Integrate(id)
+                    | Command::FixDesktopEntry(id)
                     | Command::Launch(id, _)
                     | Command::Rollback(id)
                     | Command::Remove(id, _) => id.clone(),
@@ -1061,6 +1043,8 @@ fn coordinate(
                         let result = match action {
                             Command::Integrate(_) => crate::desktop::integrate(&app)
                                 .map(|p| format!("Desktop entry: {}", p.display())),
+                            Command::FixDesktopEntry(_) => crate::desktop::repair(&app)
+                                .map(|p| format!("Desktop entry repaired: {}", p.display())),
                             Command::Launch(_, executable) => {
                                 crate::launcher::launch(&app.path, executable)
                                     .map(|_| format!("Launched {}", app.metadata.name))

@@ -116,7 +116,180 @@ pub(super) fn apply(style: &mut egui::Style, animations: bool) {
 pub(super) enum ButtonKind {
     Primary,
     Secondary,
+    Destructive,
     Quiet,
+}
+
+/// Centered modal sizing and spacing shared by AppVault dialogs.
+pub(super) fn modal<R>(
+    ctx: &egui::Context,
+    id: &'static str,
+    preferred_width: f32,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::ModalResponse<R> {
+    let inner_width = (ctx.content_rect().width() - 32. - 44.).clamp(1., preferred_width - 44.);
+    egui::Modal::new(egui::Id::unique(id))
+        .frame(egui::Frame::window(&ctx.global_style()).inner_margin(22))
+        .backdrop_color(Color32::from_black_alpha(150))
+        .show(ctx, |ui| {
+            ui.set_width(inner_width);
+            contents(ui)
+        })
+}
+
+/// Shared title, optional supporting line, and dismiss control.
+pub(super) fn dialog_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: Option<&str>,
+    can_close: bool,
+) -> bool {
+    let mut close = false;
+    ui.horizontal(|ui| {
+        ui.add(egui::Label::new(RichText::new(title).size(20.).strong()).truncate());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            close = action(ui, "×", ButtonKind::Quiet, can_close)
+                .on_hover_text("Close")
+                .clicked();
+        });
+    });
+    if let Some(subtitle) = subtitle {
+        ui.add(egui::Label::new(RichText::new(subtitle).small().weak()).truncate());
+    }
+    ui.separator();
+    close
+}
+
+/// A fixed-height footer row. Actions are placed right-to-left.
+pub(super) fn dialog_footer<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.separator();
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), ui.spacing().interact_size.y + 8.),
+        egui::Layout::right_to_left(egui::Align::Center),
+        contents,
+    )
+    .inner
+}
+
+/// Shortened user-facing path; callers retain the full value in tooltips/details.
+pub(super) fn display_path(path: &std::path::Path) -> String {
+    path.strip_prefix(crate::config::home()).map_or_else(
+        |_| path.display().to_string(),
+        |rest| {
+            std::path::PathBuf::from("~")
+                .join(rest)
+                .display()
+                .to_string()
+        },
+    )
+}
+
+pub(super) fn technical_details(
+    ui: &mut egui::Ui,
+    title: &str,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.collapsing(title, contents);
+}
+
+pub(super) fn information_card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    let palette = Palette::of(ui);
+    egui::Frame::new()
+        .fill(palette.input)
+        .stroke(Stroke::new(1., palette.border))
+        .corner_radius(10)
+        .inner_margin(14)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            contents(ui);
+        });
+}
+
+pub(super) fn application_card(
+    ui: &mut egui::Ui,
+    name: &str,
+    path: &std::path::Path,
+    icon: Option<&egui::TextureHandle>,
+) {
+    information_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            let size = 42.;
+            if let Some(icon) = icon {
+                ui.add(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(size)));
+            } else {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+                let color = Palette::of(ui).accent;
+                ui.painter()
+                    .rect_filled(rect, 9, color.gamma_multiply(0.18));
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    name.chars()
+                        .next()
+                        .unwrap_or('A')
+                        .to_uppercase()
+                        .to_string(),
+                    egui::FontId::proportional(size * 0.48),
+                    color,
+                );
+            }
+            ui.vertical(|ui| {
+                ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
+                ui.add(
+                    egui::Label::new(RichText::new(display_path(path)).small().weak()).truncate(),
+                )
+                .on_hover_text(path.display().to_string());
+            });
+        });
+    });
+}
+
+pub(super) fn status_banner(ui: &mut egui::Ui, message: &str, warning: bool) {
+    let palette = Palette::of(ui);
+    let color = if warning {
+        ui.visuals().warn_fg_color
+    } else {
+        palette.accent
+    };
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.10))
+        .stroke(Stroke::new(1., color.gamma_multiply(0.35)))
+        .corner_radius(8)
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(message).color(color)).wrap());
+        });
+}
+
+pub(super) fn progress_bar(ui: &mut egui::Ui, fraction: Option<f32>, animate: bool) {
+    let palette = Palette::of(ui);
+    if let Some(fraction) = fraction {
+        ui.add(
+            egui::ProgressBar::new(fraction)
+                .desired_width(ui.available_width())
+                .desired_height(8.)
+                .fill(palette.accent),
+        );
+        return;
+    }
+    let (track, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.), egui::Sense::hover());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, "Working"));
+    ui.painter().rect_filled(track, 4, palette.control);
+    let offset = if animate {
+        ui.ctx().request_repaint();
+        let time = ui.input(|input| input.time);
+        (0.5 - 0.5 * (time * 3.).cos()) as f32
+    } else {
+        0.5
+    };
+    let left = track.left() + track.width() * 0.72 * offset;
+    let segment = egui::Rect::from_min_size(
+        egui::pos2(left, track.top()),
+        Vec2::new(track.width() * 0.28, track.height()),
+    );
+    ui.painter().rect_filled(segment, 4, palette.accent);
 }
 
 /// Style actual egui buttons so native focus, disabled state and clicks are retained.
@@ -151,6 +324,21 @@ pub(super) fn action(
                 v.widgets.inactive.fg_stroke = Stroke::new(1., p.muted);
             }
             ButtonKind::Secondary => {}
+            ButtonKind::Destructive => {
+                let red = Color32::from_rgb(196, 63, 72);
+                v.override_text_color = Some(Color32::WHITE);
+                for (widget, fill) in [
+                    (&mut v.widgets.inactive, red),
+                    (&mut v.widgets.hovered, Color32::from_rgb(218, 76, 84)),
+                    (&mut v.widgets.active, Color32::from_rgb(165, 49, 58)),
+                    (&mut v.widgets.open, Color32::from_rgb(165, 49, 58)),
+                ] {
+                    widget.bg_fill = fill;
+                    widget.weak_bg_fill = fill;
+                    widget.bg_stroke = Stroke::new(1., fill);
+                    widget.fg_stroke = Stroke::new(1., Color32::WHITE);
+                }
+            }
         }
         let text = if matches!(kind, ButtonKind::Primary) {
             RichText::new(label).strong()

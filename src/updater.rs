@@ -22,8 +22,18 @@ pub fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProgressStage {
+    #[default]
+    Queued,
+    Downloading,
+    Validating,
+    Integrating,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Progress {
+    pub stage: ProgressStage,
     pub downloaded: u64,
     pub total: Option<u64>,
     pub bytes_per_second: f64,
@@ -299,7 +309,7 @@ pub(crate) async fn download_validated(
     app: &AppRecord,
     release: &Release,
     cancel: Arc<AtomicBool>,
-    progress: impl Fn(Progress) + Send + Sync + 'static,
+    progress: impl Fn(Progress) + Send + Sync,
 ) -> Result<tempfile::NamedTempFile> {
     // AppImages can be several gigabytes; the shared client timeout is intended
     // for API calls and can otherwise abort a slow but healthy download.
@@ -383,6 +393,7 @@ pub(crate) async fn download_validated(
             "Downloading".into()
         };
         progress(Progress {
+            stage: ProgressStage::Downloading,
             downloaded,
             total,
             phase: phase.clone(),
@@ -411,6 +422,7 @@ pub(crate) async fn download_validated(
             }
             if last.elapsed().as_millis() > 80 {
                 progress(Progress {
+                    stage: ProgressStage::Downloading,
                     downloaded,
                     total,
                     bytes_per_second: downloaded as f64 / start.elapsed().as_secs_f64().max(0.01),
@@ -437,6 +449,13 @@ pub(crate) async fn download_validated(
         total.is_none_or(|n| n == downloaded),
         "Download length mismatch"
     );
+    progress(Progress {
+        stage: ProgressStage::Validating,
+        downloaded,
+        total: Some(downloaded),
+        bytes_per_second: 0.,
+        phase: "Validating download".into(),
+    });
     if let Some(expected) = &release.checksum {
         let actual = match release.checksum_kind.as_deref() {
             Some("sha256" | "sha-256") => hex::encode(sha256.finalize()),
@@ -471,12 +490,6 @@ pub(crate) async fn download_validated(
     } else {
         None
     };
-    progress(Progress {
-        downloaded,
-        total: Some(downloaded),
-        bytes_per_second: 0.,
-        phase: "Validating download".into(),
-    });
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
         ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");

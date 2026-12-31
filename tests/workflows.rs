@@ -54,6 +54,15 @@ fn sandbox_workflows() {
     fs::write(&external, &entry).unwrap();
     let scan = scanner::scan(&cfg, &[], &root.join("icons"), false).unwrap();
     assert_eq!(scan.apps.len(), 1);
+    let mut legacy = scan.apps[0].clone();
+    legacy.metadata.name = p.file_stem().unwrap().to_string_lossy().into_owned();
+    legacy.metadata.name_from_filename = false;
+    legacy.metadata.embedded_desktop = None;
+    let refreshed = scanner::scan(&cfg, &[legacy.clone()], &root.join("icons"), false).unwrap();
+    assert_eq!(refreshed.apps[0].metadata.name, "Fixture App");
+    assert!(!refreshed.apps[0].metadata.name_from_filename);
+    let cached_again = scanner::scan(&cfg, &refreshed.apps, &root.join("icons"), false).unwrap();
+    assert_eq!(cached_again.apps[0].metadata.name, "Fixture App");
     assert_eq!(scan.apps[0].desktop_entries, vec![external.clone()]);
     assert_eq!(fs::read_dir(&entries).unwrap().count(), 1);
     assert_eq!(fs::read_to_string(&external).unwrap(), entry);
@@ -65,6 +74,20 @@ fn sandbox_workflows() {
     let text = fs::read_to_string(&owned).unwrap();
     assert!(desktop::references(&text, &p));
     assert!(!text.contains("malicious"));
+    let replacement = apps.join("Fixture App Next.AppImage");
+    fixture(&replacement, Some("2.0"), 62);
+    let mut moved = app.clone();
+    moved.path = replacement.clone();
+    assert_eq!(desktop::repair(&moved).unwrap(), owned);
+    let repaired = fs::read_to_string(&owned).unwrap();
+    assert!(desktop::references(&repaired, &replacement));
+    assert!(!desktop::references(&repaired, &p));
+    assert!(desktop::is_owned(&owned));
+    desktop::repair(&app).unwrap();
+    assert!(desktop::references(
+        &fs::read_to_string(&owned).unwrap(),
+        &p
+    ));
     let validator = std::process::Command::new("desktop-file-validate")
         .arg(&owned)
         .output();
@@ -785,6 +808,22 @@ fn dynamic_github_workflow() {
                 .is_err()
             );
             assert!(!plan.path().unwrap().exists());
+
+            let mut cancelled = plan.clone();
+            cancelled.release.url = tls_server("200 OK", fs::read(&image).unwrap(), None);
+            cancelled.release.checksum = None;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let from_progress = cancel.clone();
+            let result = appvault::installer::install(&client, cancelled, &cfg, cancel, move |p| {
+                if p.stage == updater::ProgressStage::Validating {
+                    from_progress.store(true, Ordering::Relaxed);
+                }
+            })
+            .await;
+            assert_eq!(result.err().unwrap().to_string(), "Download cancelled");
+            assert!(!plan.path().unwrap().exists());
+            assert_eq!(fs::read_dir(&cfg.directory).unwrap().count(), 0);
+
             let mut changed = cfg.clone();
             changed.prerelease = true;
             assert!(
@@ -836,19 +875,42 @@ fn dynamic_github_workflow() {
                 plan.clone(),
             )));
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            use appvault::tasks::Event;
+            use updater::ProgressStage::{Downloading, Integrating, Queued, Validating};
+            let mut stages = Vec::new();
+            let mut installed_id = None;
             let mut installed = loop {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "GitHub install did not finish"
                 );
-                if let Ok(appvault::tasks::Event::Snapshot(apps)) = backend
+                match backend
                     .rx
                     .recv_timeout(std::time::Duration::from_millis(200))
-                    && let Some(app) = apps.into_iter().find(|a| a.path == plan.path().unwrap())
                 {
-                    break app;
+                    Ok(Event::Progress(id, progress)) if id == appvault::installer::ID => {
+                        if stages.last() != Some(&progress.stage) {
+                            stages.push(progress.stage);
+                        }
+                    }
+                    Ok(Event::GithubInstalled(result)) => {
+                        let (id, warnings) = result.unwrap();
+                        assert!(warnings.is_empty(), "{warnings:?}");
+                        installed_id = Some(id);
+                    }
+                    Ok(Event::Snapshot(apps)) => {
+                        if let Some(app) = apps
+                            .into_iter()
+                            .find(|app| Some(&app.id) == installed_id.as_ref())
+                        {
+                            assert_eq!(app.path, plan.path().unwrap());
+                            break app;
+                        }
+                    }
+                    _ => {}
                 }
             };
+            assert_eq!(stages, [Queued, Downloading, Validating, Integrating]);
             drop(backend);
             assert!(installed.executable);
             assert_eq!(installed.metadata.name, "GitHub Installed App");
