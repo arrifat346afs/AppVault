@@ -339,12 +339,11 @@ impl AppVault {
                 ui.spacing_mut().item_spacing.y = 6.;
                 logo(ui, &self.brand_icon, 48.);
                 ui.add_space(20.);
-                for (p, icon) in [(Page::All, theme::NavIcon::Applications)] {
-                    let count = self.apps.len();
-                    let r = theme::navigation(ui, icon, p.label(), Some(count), self.page == p);
-                    if r.clicked() {
-                        self.page = p;
-                    }
+                let (p, icon) = (Page::All, theme::NavIcon::Applications);
+                let count = self.apps.len();
+                let r = theme::navigation(ui, icon, p.label(), Some(count), self.page == p);
+                if r.clicked() {
+                    self.page = p;
                 }
                 ui.add_space(8.);
                 if theme::navigation(
@@ -1544,7 +1543,7 @@ impl AppVault {
                                     else if !checked { selected.retain(|path| path != entry); }
                                 }
                                 theme::technical_details(ui, "Desktop entry paths", |ui| {
-                                    for entry in external.iter().copied() {
+                                    for entry in &external {
                                         ui.label(entry.display().to_string());
                                     }
                                 });
