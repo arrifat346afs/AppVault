@@ -3,6 +3,20 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path};
 
+/// Only the instance holding this lock may replace library.json.
+pub(crate) fn instance_lock() -> std::io::Result<fs::File> {
+    let dir = crate::config::state_dir();
+    fs::create_dir_all(&dir)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("instance.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&file)?;
+    Ok(file)
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Database {
     pub schema: u32,

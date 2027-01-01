@@ -284,6 +284,18 @@ fn ownership() -> Result<HashMap<PathBuf, String>> {
     }
     Ok(serde_json::from_slice(&fs::read(p)?)?)
 }
+// File-manager opens can integrate an image concurrently with a GUI scan.
+fn integration_lock() -> Result<fs::File> {
+    fs::create_dir_all(config::state_dir())?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(config::state_dir().join("integrations.lock"))?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
+}
+
 fn digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(bytes))
@@ -337,6 +349,7 @@ fn entry_text(app: &AppRecord) -> Result<String> {
     Ok(text)
 }
 pub fn integrate(app: &AppRecord) -> Result<PathBuf> {
+    let _lock = integration_lock()?;
     let index = index_in(&application_dirs());
     if let Some(p) = find(&index, &app.path).first() {
         return Ok(p.clone());
@@ -366,6 +379,7 @@ pub fn integrate(app: &AppRecord) -> Result<PathBuf> {
 /// Rebuild AppVault-owned desktop entries for this application. External entries
 /// are reused but never changed or deleted.
 pub fn repair(app: &AppRecord) -> Result<PathBuf> {
+    let lock = integration_lock()?;
     let mut owners = ownership()?;
     let managed: Vec<_> = owners
         .iter()
@@ -381,6 +395,7 @@ pub fn repair(app: &AppRecord) -> Result<PathBuf> {
     let index = index_in(&application_dirs());
     let current = find(&index, &app.path);
     if let Some(external) = current.iter().find(|path| !managed.contains(path)) {
+        drop(lock);
         for path in &managed {
             if path.as_path() != external.as_path() {
                 remove_owned(path)?;
@@ -415,6 +430,7 @@ pub fn repair(app: &AppRecord) -> Result<PathBuf> {
     owners.insert(path.clone(), digest(text.as_bytes()));
     crate::storage::atomic_json(&ownership_path(), &owners)?;
     fs::File::open(&dir)?.sync_all()?;
+    drop(lock);
     for stale in managed {
         if stale != path {
             remove_owned(&stale)?;
@@ -424,6 +440,7 @@ pub fn repair(app: &AppRecord) -> Result<PathBuf> {
     Ok(path)
 }
 pub fn remove_owned(path: &Path) -> Result<()> {
+    let _lock = integration_lock()?;
     ensure!(
         is_owned(path),
         "Entry was not created by AppVault or was changed externally; it was retained"
@@ -433,6 +450,7 @@ pub fn remove_owned(path: &Path) -> Result<()> {
 /// Called only for an entry explicitly selected in the removal confirmation.
 /// Recheck its target while the AppImage still exists; never match by display name.
 pub fn remove_confirmed(path: &Path, image: &Path) -> Result<()> {
+    let _lock = integration_lock()?;
     let mut text = String::new();
     fs::File::open(path)?
         .take(256 * 1024)
@@ -466,6 +484,7 @@ fn refresh(dir: &Path) {
 /// Register AppVault itself with a stable desktop ID matching its Wayland app ID.
 /// Existing entries owned by another tool are reused without changing them.
 pub fn integrate_appvault(image: &Path, version: &str) -> Result<PathBuf> {
+    let lock = integration_lock()?;
     let index = index_in(&application_dirs());
     let existing = find(&index, image);
     if let Some(external) = existing.iter().find(|p| !is_owned(p)) {
@@ -491,7 +510,7 @@ pub fn integrate_appvault(image: &Path, version: &str) -> Result<PathBuf> {
     fs::File::open(config::data_home().join("icons/hicolor"))?
         .set_modified(std::time::SystemTime::now())?;
     let text = format!(
-        "[Desktop Entry]\nType=Application\nName=AppVault\nComment=Discover, integrate and update your AppImages\nExec={}\nTryExec={}\nIcon=io.appvault.AppVault\nTerminal=false\nCategories=Settings;PackageManager;\nStartupWMClass=io.appvault.AppVault\nX-AppImage-Version={}\nX-AppVault-Id=appvault-self\n",
+        "[Desktop Entry]\nType=Application\nName=AppVault\nComment=Discover, integrate and update your AppImages\nExec={} %f\nTryExec={}\nIcon=io.appvault.AppVault\nTerminal=false\nCategories=Settings;PackageManager;\nMimeType=application/vnd.appimage;application/x-iso9660-appimage;application/x-appimage;\nStartupWMClass=io.appvault.AppVault\nX-AppImage-Version={}\nX-AppVault-Id=appvault-self\n",
         quoted_exec(image)?,
         clean(image.to_str().context("Non-UTF-8 AppImage path")?),
         clean(version)
@@ -519,6 +538,7 @@ pub fn integrate_appvault(image: &Path, version: &str) -> Result<PathBuf> {
     owners.insert(path.clone(), digest(text.as_bytes()));
     crate::storage::atomic_json(&ownership_path(), &owners)?;
     fs::File::open(&dir)?.sync_all()?;
+    drop(lock);
     for entry in existing.iter().filter(|p| **p != path) {
         // Replace only earlier AppVault-owned entries, after the new one is durable.
         remove_owned(entry)?;

@@ -6,6 +6,7 @@ pub mod installer;
 pub mod launcher;
 pub mod metadata;
 pub mod model;
+pub mod open;
 pub mod providers;
 pub mod scanner;
 pub mod self_manage;

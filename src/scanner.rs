@@ -33,6 +33,16 @@ pub fn candidates(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 pub fn scan(config: &Config, old: &[AppRecord], icons: &Path, force: bool) -> Result<ScanResult> {
     let paths = candidates(&config.directory)?;
+    scan_paths(paths, old, icons, force, config.auto_integrate)
+}
+
+pub(crate) fn scan_paths(
+    paths: impl IntoIterator<Item = PathBuf>,
+    old: &[AppRecord],
+    icons: &Path,
+    force: bool,
+    auto_integrate: bool,
+) -> Result<ScanResult> {
     let index = crate::desktop::index_in(&crate::desktop::application_dirs());
     let mut apps = vec![];
     let mut warnings = vec![];
@@ -68,6 +78,10 @@ pub fn scan(config: &Config, old: &[AppRecord], icons: &Path, force: bool) -> Re
         let filename_name = path.file_stem().unwrap_or_default().to_string_lossy();
         let legacy_filename_fallback =
             !app.metadata.name_from_filename && app.metadata.name == filename_name;
+        let inspect = || {
+            std::panic::catch_unwind(|| crate::metadata::inspect(&path, icons, &id))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("malformed filesystem")))
+        };
         if force
             || cached.is_none()
             || legacy_filename_fallback
@@ -75,9 +89,8 @@ pub fn scan(config: &Config, old: &[AppRecord], icons: &Path, force: bool) -> Re
             || app.modified_ns != modified_ns
             || app.inode != stat.ino()
         {
-            let metadata = std::panic::catch_unwind(|| crate::metadata::inspect(&path, icons, &id));
-            match metadata {
-                Ok(Ok(mut m)) => {
+            match inspect() {
+                Ok(mut m) => {
                     if (m.version.is_none() || m.version_from_filename)
                         && cached.is_some_and(|a| {
                             !a.metadata.version_from_filename
@@ -91,12 +104,8 @@ pub fn scan(config: &Config, old: &[AppRecord], icons: &Path, force: bool) -> Re
                     }
                     app.metadata = m;
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     warnings.push(format!("{}: {e:#}", path.display()));
-                    continue;
-                }
-                Err(_) => {
-                    warnings.push(format!("{}: malformed filesystem", path.display()));
                     continue;
                 }
             }
@@ -113,6 +122,12 @@ pub fn scan(config: &Config, old: &[AppRecord], icons: &Path, force: bool) -> Re
             if app.source.as_ref().is_some_and(|s| s.verified) {
                 app.update_state = crate::model::UpdateState::Failed;
                 app.error = Some("The application changed. Check for updates again.".into());
+            }
+        } else if app.metadata.icon.as_ref().is_some_and(|p| !p.is_file()) {
+            // Cache eviction is not an AppImage change. Keep the last update check and version.
+            match inspect().and_then(|m| m.icon.context("could not extract embedded icon")) {
+                Ok(icon) => app.metadata.icon = Some(icon),
+                Err(e) => warnings.push(format!("{}: icon recovery failed: {e:#}", path.display())),
             }
         }
         let after = fs::metadata(&path)?;
@@ -157,7 +172,7 @@ pub fn scan(config: &Config, old: &[AppRecord], icons: &Path, force: bool) -> Re
         if app.source.as_ref().is_some_and(|s| !s.verified) {
             app.update_state = crate::model::UpdateState::NeedsConfirmation;
         }
-        if config.auto_integrate && !app.integrated() {
+        if auto_integrate && !app.integrated() {
             match crate::desktop::integrate(&app) {
                 Ok(p) => app.desktop_entries.push(p),
                 Err(e) => {

@@ -2,9 +2,10 @@
 Type=Application
 Name=AppVault
 Comment=Discover, integrate and update your AppImages
-Exec=appvault
+Exec=appvault %f
+MimeType=application/vnd.appimage;application/x-iso9660-appimage;application/x-appimage;
 Icon=io.appvault.AppVault
 Terminal=false
 Categories=Settings;PackageManager;
 StartupWMClass=io.appvault.AppVault
-X-AppImage-Version=0.1.4
+X-AppImage-Version=0.1.7

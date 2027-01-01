@@ -14,7 +14,7 @@ fn main() -> Result<()> {
         }
         Some("--help" | "-h") => {
             println!(
-                "AppVault — native Linux AppImage manager\n\nUsage: appvault [--help | --version | --inspect FILE | --scan DIRECTORY]\n\n--inspect and --scan are read-only and print JSON. Inspection never executes AppImages.\nRun without arguments to open the graphical interface."
+                "AppVault — native Linux AppImage manager\n\nUsage: appvault [--help | --version | --inspect FILE | --scan DIRECTORY | --open FILE | FILE.AppImage]\n\n--inspect and --scan are read-only and print JSON. Inspection never executes AppImages.\nOpening a trusted local AppImage integrates and runs it without opening a window.\nRun without arguments to open the graphical interface."
             );
             return Ok(());
         }
@@ -42,6 +42,24 @@ fn main() -> Result<()> {
             }
             println!("{}", serde_json::to_string_pretty(&result.apps)?);
             return Ok(());
+        }
+        Some(s) if s == "--open" || !s.starts_with('-') => {
+            let files = if s == "--open" { &args[1..] } else { &args[..] };
+            let [file] = files else {
+                anyhow::bail!("Usage: appvault --open FILE.AppImage");
+            };
+            let result = appvault::open::integrate_and_run(std::path::Path::new(file));
+            if let Err(e) = &result {
+                let _ = std::process::Command::new("notify-send")
+                    .args([
+                        "--app-name=AppVault",
+                        "--",
+                        "AppVault could not open the AppImage",
+                    ])
+                    .arg(format!("{e:#}"))
+                    .status();
+            }
+            return result;
         }
         Some(s) => anyhow::bail!("Unknown option: {s}. See --help"),
         None => {}

@@ -118,14 +118,8 @@ impl Backend {
             std::fs::create_dir_all(&config.directory)
                 .context("Cannot create application directory")?;
         }
-        std::fs::create_dir_all(crate::config::state_dir())?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(crate::config::state_dir().join("instance.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&file).context("AppVault is already running")?;
+        let file = crate::storage::instance_lock()
+            .context("Cannot lock the AppVault library. Is AppVault already running?")?;
         let path = crate::config::state_dir().join("library.json");
         let db = Database::load(&path)?;
         let (tx, rx) = mpsc::channel();
@@ -934,18 +928,18 @@ fn coordinate(
                     continue;
                 }
                 let dir = crate::config::cache_dir();
-                match std::fs::remove_dir_all(&dir) {
-                    Ok(()) => {
-                        pending_scan = true;
-                        force_scan = true;
-                        emit.send(Event::Notice(
-                            "Metadata and icon cache cleared".into(),
-                            false,
-                        ));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => emit.send(Event::Notice(e.to_string(), true)),
+                if let Err(e) = std::fs::remove_dir_all(&dir)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    emit.send(Event::Notice(e.to_string(), true));
+                    continue;
                 }
+                pending_scan = true;
+                force_scan = true;
+                emit.send(Event::Notice(
+                    "Metadata and icon cache cleared".into(),
+                    false,
+                ));
             }
             action => {
                 if busy.contains_key(crate::self_manage::ID)

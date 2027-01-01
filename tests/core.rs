@@ -105,6 +105,52 @@ fn upgrades_cached_missing_versions_and_preserves_managed_versions_on_refresh() 
     assert!(!scan.apps[0].metadata.version_from_filename);
 }
 #[test]
+fn rescan_restores_evicted_icons_without_invalidating_update_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let icons = tmp.path().join("icons");
+    let config = appvault::config::Config {
+        directory: tmp.path().into(),
+        auto_integrate: false,
+        ..Default::default()
+    };
+    fixture(&tmp.path().join("A.AppImage"), None, 62);
+    fixture(&tmp.path().join("B.AppImage"), None, 62);
+    let mut apps = scanner::scan(&config, &[], &icons, false).unwrap().apps;
+    let missing = apps[0].metadata.icon.clone().unwrap();
+    let expected = fs::read(&missing).unwrap();
+    fs::remove_file(&missing).unwrap();
+    let retained = apps[1].metadata.icon.clone().unwrap();
+    let modified = std::time::UNIX_EPOCH;
+    fs::File::open(&retained)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    apps[0].source = Some(source());
+    metadata::set_release_version(&mut apps[0].metadata, "1.5".into());
+    apps[0].update_state = UpdateState::Available;
+    apps[0].checked_at = Some(123);
+    apps[0].release = Some(Release {
+        version: "2.0".into(),
+        ..Default::default()
+    });
+
+    let scan = scanner::scan(&config, &apps, &icons, false).unwrap();
+    let repaired = &scan.apps[0];
+    assert_eq!(
+        fs::read(repaired.metadata.icon.as_ref().unwrap()).unwrap(),
+        expected
+    );
+    assert_eq!(
+        fs::metadata(retained).unwrap().modified().unwrap(),
+        modified
+    );
+    assert_eq!(repaired.metadata.version.as_deref(), Some("1.5"));
+    assert_eq!(repaired.update_state, UpdateState::Available);
+    assert_eq!(repaired.checked_at, Some(123));
+    assert_eq!(repaired.release.as_ref().unwrap().version, "2.0");
+}
+
+#[test]
 fn scanner_is_shallow_case_insensitive_and_read_only() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("apps");

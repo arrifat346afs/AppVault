@@ -362,6 +362,14 @@ fn self_management_workflow(root: &std::path::Path) {
     let text = fs::read_to_string(&entry).unwrap();
     assert!(desktop::references(&text, &installed));
     assert!(text.contains("Icon=io.appvault.AppVault"));
+    let fields = desktop::parse_entry(&text);
+    assert_eq!(
+        fields["Exec"],
+        format!("{} %f", desktop::quoted_exec(&installed).unwrap())
+    );
+    for mime in ["application/vnd.appimage", "application/x-iso9660-appimage"] {
+        assert!(fields["MimeType"].split(';').any(|item| item == mime));
+    }
     assert!(
         appvault::config::data_home()
             .join("icons/hicolor/256x256/apps/io.appvault.AppVault.png")

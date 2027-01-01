@@ -16,6 +16,8 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) const MAX_IMAGE_SIZE: u64 = 16 * 1024 * 1024 * 1024;
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -162,17 +164,22 @@ fn check_running(app: &AppRecord, policy: CommitPolicy) -> Result<()> {
     Ok(())
 }
 pub(crate) fn validate_replacement(app: &AppRecord, path: &Path) -> Result<()> {
+    validate_image(path, &app.metadata.architecture)
+}
+
+pub(crate) fn validate_image(path: &Path, architecture: &str) -> Result<()> {
     let info = crate::appimage::validate(path)?;
     ensure!(
-        info.architecture == app.metadata.architecture,
-        "Replacement architecture differs from installed application"
+        info.architecture == architecture,
+        "AppImage architecture is {}, expected {architecture}",
+        info.architecture
     );
     if info.format == 2 {
         backhand::FilesystemReader::from_reader_with_offset(
             std::io::BufReader::new(fs::File::open(path)?),
             info.offset,
         )
-        .context("Replacement filesystem is malformed")?;
+        .context("AppImage filesystem is malformed")?;
     }
     Ok(())
 }
@@ -355,9 +362,8 @@ pub(crate) async fn download_validated(
     let mut total = release
         .size
         .or_else(|| parts.iter().try_fold(0u64, |n, p| n.checked_add(p.size?)));
-    const MAX: u64 = 16 * 1024 * 1024 * 1024;
     ensure!(
-        total.is_none_or(|n| n <= MAX),
+        total.is_none_or(|n| n <= MAX_IMAGE_SIZE),
         "Download exceeds 16 GiB safety limit"
     );
     use futures_util::StreamExt;
@@ -375,7 +381,7 @@ pub(crate) async fn download_validated(
         .error_for_status()?;
         let expected_length = response.content_length().or(part.size);
         ensure!(
-            expected_length.is_none_or(|n| n <= MAX),
+            expected_length.is_none_or(|n| n <= MAX_IMAGE_SIZE),
             "Download exceeds 16 GiB safety limit"
         );
         if let (Some(header), Some(expected)) = (response.content_length(), part.size) {
@@ -413,7 +419,10 @@ pub(crate) async fn download_validated(
             let chunk = chunk?;
             downloaded += chunk.len() as u64;
             part_downloaded += chunk.len() as u64;
-            ensure!(downloaded <= MAX, "Download exceeds 16 GiB safety limit");
+            ensure!(
+                downloaded <= MAX_IMAGE_SIZE,
+                "Download exceeds 16 GiB safety limit"
+            );
             staging.write_all(&chunk)?;
             sha256.update(&chunk);
             sha1.update(&chunk);

@@ -9,10 +9,10 @@ A native Linux AppImage manager written in Rust and egui/eframe. AppVault works 
 The release files are in `dist/`:
 
 ```sh
-chmod +x dist/AppVault-0.1.5-x86_64.AppImage
-./dist/AppVault-0.1.5-x86_64.AppImage
+chmod +x dist/AppVault-0.1.7-x86_64.AppImage
+./dist/AppVault-0.1.7-x86_64.AppImage
 # Or use the ordinary Linux executable:
-./dist/appvault-0.1.5-linux-x86_64
+./dist/appvault-0.1.7-linux-x86_64
 ```
 
 AppVault starts with `~/Applications`. Settings accept another absolute directory (including `~/` shorthand). Automatic discovery, directory monitoring, desktop integration, and checks of confirmed sources are enabled initially. **Automatic installation of updates is disabled.** A missing application directory is created when automatic discovery is enabled.
@@ -24,6 +24,14 @@ AppVault has a built-in update source pointing to this repository's GitHub Relea
 Only immediate regular files and links to regular files with a case-insensitive `.AppImage` extension are candidates. Directories, including `appman/` and `descify/`, are never traversed. The ELF/AppImage signatures and filesystem structure are checked; an extension alone is insufficient. Discovery never moves, renames, executes, or changes the permissions of an image. The first launch of a non-executable image asks before adding the owner execute bit.
 
 The window supports native Wayland and X11, system/dark/light themes, grid/list layouts, search, sorting, application details, source configuration, and individual or bulk updates. Set `WINIT_UNIX_BACKEND=x11` if you explicitly want the X11 backend. No background daemon is installed: discovery and scheduled checks run while AppVault is open.
+
+## Open a downloaded AppImage
+
+After installing AppVault, right-click a trusted `.AppImage` in your file manager and choose **Open With → AppVault**. For an older installation, use **Settings → AppVault installation & updates → Install / repair launcher** from the updated AppImage. File managers that use the freedesktop MIME database can offer AppVault without a plugin or a running daemon. AppVault does not set itself as the default. To use double-click, select it as your preferred opener in the file manager if supported.
+
+**Opening runs code.** Only choose this action for applications you trust. It validates the image and architecture, copies it into your configured Applications folder, makes the library copy executable, creates or reuses its menu entry, and launches it without opening the manager window. The original download is retained. Identical copies are reused; a different file with the same name is never overwritten or launched. An image already in the library is used in place. This explicit action works even if automatic desktop integration is off. If an open window has directory monitoring disabled, use **Rescan** to refresh the list.
+
+The equivalent command is `appvault --open "/path/to/Example.AppImage"`. Use `--inspect` instead to inspect a download without running it. Errors go to standard error and, when available, a desktop notification.
 
 ## Build
 
@@ -57,6 +65,7 @@ For a standalone binary installed as `appvault` on your desktop session's `PATH`
 appvault_data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
 install -Dm644 packaging/io.appvault.AppVault.desktop "$appvault_data_dir/applications/io.appvault.AppVault.desktop"
 install -Dm644 "Sync Package A Icon.png" "$appvault_data_dir/icons/io.appvault.AppVault.png"
+update-desktop-database "$appvault_data_dir/applications"
 ```
 
 ## Update mechanisms
@@ -158,7 +167,7 @@ Files use the XDG conventions:
 | `$XDG_DATA_HOME/appvault/self-update-pending.json` | Verified replacement identity for recovery after an interrupted self-update |
 | `$XDG_DATA_HOME/icons/hicolor/192x192/apps/` | Installed launcher icons |
 
-State uses small, atomically replaced JSON documents rather than a database runtime. Malformed state/settings are reported and retained instead of silently overwritten. Unchanged AppImages reuse cached metadata; a rescan refreshes desktop-entry associations without unpacking their payloads again. Settings → Cache → Clear metadata and icon cache forces fresh inspection. Settings include scan/monitor preferences, check frequency, release channel, backups, appearance, download concurrency, and optional automatic installation. Settings cards use two columns on wide windows and stack on smaller windows; Save settings stays above the scrolling content. AppVault's installation paths and version details are available under Installation details.
+State uses small, atomically replaced JSON documents rather than a database runtime. Malformed state/settings are reported and retained instead of silently overwritten. Unchanged AppImages reuse cached metadata. Startup scans and Rescan refresh desktop-entry associations and restore missing cached icons without resetting update checks. Settings → Cache → Clear metadata and icon cache forces fresh inspection. Settings include scan/monitor preferences, check frequency, release channel, backups, appearance, download concurrency, and optional automatic installation. Settings cards use two columns on wide windows and stack on smaller windows; Save settings stays above the scrolling content. AppVault's installation paths and version details are available under Installation details.
 
 ## Architecture
 
